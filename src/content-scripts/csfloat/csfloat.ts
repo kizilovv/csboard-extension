@@ -15,6 +15,7 @@
 import { priceEngine, CURRENCIES } from '../../shared/price-engine';
 import { buildCsfloatSearchUrl, getBuffLink, getCsboardLink } from '../../shared/items';
 import { createLogger } from '../../shared/logger';
+import { whenSiteEnabled } from '../../shared/enhancements';
 import {
   buildListingMetadataView,
   type CsfloatListingMetadataText,
@@ -573,7 +574,7 @@ function injectPriceOverlay(card: Element, listing: CSFListing): void {
     return;
   }
 
-  const buffLink = getBuffLink(marketHashName);
+  const buffLink = getBuffLink(marketHashName, phase);
   const onSellPage = isSellPage();
 
   // Reference (Buff) price in USD cents — same currency unit as listing.price.
@@ -837,7 +838,7 @@ function injectComparableCsfloatLookup(card: Element, listing: CSFListing): void
     dopplerPhase: listing.item.phase,
     isStatTrak: listing.item.is_stattrak === true || listing.item.is_stattrak === 1,
     isSouvenir: listing.item.is_souvenir === true || listing.item.is_souvenir === 1,
-  }, { mode: 'comparable', dynamicFloatForKnifeGlove: true });
+  }, { mode: 'comparable', dynamicFloatForGloves: true });
   comparable.target = '_blank';
   comparable.rel = 'noopener noreferrer';
   comparable.textContent = 'Find comparable listings on CSFloat';
@@ -962,7 +963,7 @@ function adjustSellDialog(dialog: Element): void {
   // The sell dialog price input is USD; auto-pricing logic uses USD dollars.
   const refCents = bid?.cents ?? buyOrder?.cents ?? 0;
   const refPrice = refCents / 100;
-  const buffLink = getBuffLink(marketHashName);
+  const buffLink = getBuffLink(marketHashName, phase);
   const orderDisplay = buyOrder?.cents ? formatCsfPrice(buyOrder.cents).display : '';
   const listingDisplay = bid?.cents ? formatCsfPrice(bid.cents).display : '';
   const orderHtml = buyOrder?.cents
@@ -1678,8 +1679,11 @@ function syncDetailCard(): void {
   injectCsboardPanel(card, listing);
 }
 
+/* The master switch is checked here, once, before anything is drawn. */
+const bootstrap = () => { initUI(); };
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => initUI());
+  document.addEventListener('DOMContentLoaded', () => whenSiteEnabled('csfloat', bootstrap));
 } else {
-  initUI();
+  whenSiteEnabled('csfloat', bootstrap);
 }

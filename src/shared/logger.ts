@@ -39,7 +39,7 @@ export interface Logger {
 }
 
 const SENSITIVE_KEY = /(?:authorization|cookie|password|passwd|access.?token|session(?:id)?|steamloginsecure|guard|shared.?secret|identity.?secret|api.?key|ciphertext|\benc\b|proof)/i;
-const SENSITIVE_VALUE = /(?:bearer\s+[a-z0-9._~+\/-]+=*|steamLoginSecure|sessionid\s*[=:]|data-loyalty_webapi_token|access_token=|authorization\s*[=:]|shared_secret|identity_secret)/i;
+const SENSITIVE_VALUE = /(?:bearer\s+[a-z0-9._~+\/-]+=*|steamLoginSecure|sessionid\s*[=:]|webapi_token|access_token=|authorization\s*[=:]|shared_secret|identity_secret)/i;
 
 function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 5) return '[REDACTED_DEPTH]';
@@ -57,6 +57,24 @@ function redactValue(value: unknown, depth = 0): unknown {
     return output;
   }
   return value;
+}
+
+/**
+ * Turn anything a rejected promise can carry into one readable sentence.
+ *
+ * Passing a raw value as log *data* is what produced "[object Object]" in a
+ * user's screenshot: the message said nothing and the reason was one level
+ * down, where a console screenshot never reaches. A cause belongs in the
+ * message text.
+ */
+export function describeError(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) return error.message;
+  try {
+    return JSON.stringify(error) ?? 'unknown error';
+  } catch {
+    return 'unknown error';
+  }
 }
 
 /** Exported for security snapshot tests and sanitized diagnostics export. */

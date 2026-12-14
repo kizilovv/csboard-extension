@@ -10,6 +10,9 @@ upstream packages and the installed package metadata.
 - `csgo-fade-percentage-calculator` — MIT License — fade metadata calculation.
 - `buffer`, `base64-js`, `ieee754` and `crc-32` — MIT/ISC-compatible
   licenses — browser data encoding used by bundled runtime modules.
+- `tlsn-wasm` — MIT OR Apache-2.0 — the TLSNotary prover, shipped unmodified
+  under `vendor/tlsn-wasm/` (WebAssembly and its loader) and loaded only while
+  a P2P delivery is being proved.
 
 The build copies the exact license text and version for every package present in
 the esbuild dependency graph to `third_party_licenses/` inside the extension

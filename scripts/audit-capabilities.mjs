@@ -38,18 +38,41 @@ if ((manifest.host_permissions || []).some((value) =>
   fail('CSFolder external messaging must not grant CSFolder host access');
 }
 
+/*
+  `declarativeNetRequestWithHostAccess` left this list on 2026-08-30, owner's
+  call, and it is the narrow variant on purpose: it can only act where the
+  extension already holds host permission, and our single rule rewrites one
+  header on one exact URL for requests this extension itself initiates. The
+  broad `declarativeNetRequest` stays forbidden — that one reaches everywhere.
+
+  It is here because the trade send moved into the service worker, and Steam
+  refuses a create-offer POST whose Referer is not a trade page. `fetch` may not
+  set that header, so this rule is the only way to send without opening a Steam
+  window in the seller's face.
+*/
+/*
+  `cookies` left this list on 02.12.2026. Steam's store stopped giving out the
+  token the day before, and the browser's own Steam login cookie is the one
+  place it is still found (CSFloat reads it there since their 5.19.4). Whether
+  the manifest declares it, required or optional, is the owner's decision and
+  that one line; this audit no longer refuses it, and holds it to what it is
+  for: declared at most once, and used by one file for one cookie
+  (test/steam-login-cookie-token.test.ts). Chrome's permission list shows no
+  warning for it, so it is not what the «broad permission» name meant either.
+*/
 const forbiddenPermissions = new Set([
-  'cookies',
   'debugger',
   'scripting',
   'tabs',
   'webRequest',
   'webRequestBlocking',
   'declarativeNetRequest',
-  'declarativeNetRequestWithHostAccess',
 ]);
-for (const permission of manifest.permissions || []) {
+for (const permission of [...(manifest.permissions || []), ...(manifest.optional_permissions || [])]) {
   if (forbiddenPermissions.has(permission)) fail(`forbidden broad permission: ${permission}`);
+}
+if ((manifest.permissions || []).includes('cookies') && (manifest.optional_permissions || []).includes('cookies')) {
+  fail('cookies must be declared once: required or optional, not both');
 }
 
 const expectedBuffMatches = ['https://buff.163.com/*', 'https://*.buff.163.com/*'];
@@ -144,10 +167,25 @@ for (const forbiddenInput of [
   }
 }
 
+/*
+  The worker composes the offer now, so the two strings that compose one are no
+  longer disqualifying. Owner's call, 2026-08-30, after the tab handshake was
+  failing sends outright: sellers were told to check their pop-up blocker on
+  offers Steam would have accepted.
+
+  What this costs, stated plainly: a compromised service worker can build a
+  trade offer with no Steam page in front of it. What it does not cost: the
+  asset and the recipient still arrive as an instruction from OUR backend, and
+  `annotate-trade` still refuses any report whose given assets do not contain
+  the order's own asset — so a substituted or invented offer cannot be recorded
+  against a sale.
+
+  The rest of this list is untouched and must stay that way. Those are commands
+  a PAGE can push at the worker, which is a different risk from the worker
+  carrying out an instruction our own server issued.
+*/
 const serviceWorker = readFileSync(resolve(root, 'build/service-worker.js'), 'utf8');
 for (const forbiddenCapability of [
-  '/tradeoffer/new/send',
-  'trade_offer_access_token',
   '/api/p2p/ext/',
   'P2P_CREATE_AND_ANNOTATE',
   'P2P_BUY',
@@ -180,13 +218,30 @@ for (const forbiddenCapability of [
   'localStorage',
   'sessionStorage',
   'indexedDB',
-  'fetch(',
   'XMLHttpRequest',
   'sendBeacon',
+  'WebSocket',
+  'EventSource',
 ]) {
   if (steamCredentialBridge.includes(forbiddenCapability)) {
     fail(`Steam credential bridge includes forbidden capability: ${forbiddenCapability}`);
   }
+}
+/*
+  The bridge holds a credential, so its network surface is pinned rather than
+  merely limited. Since 1.1.28 it may ask Steam for the page it already runs on
+  the origin of, to replace a token that expired while the tab sat open. That
+  is all: one fetch, to a constant path on the only origin the bundle names, a
+  plain GET that carries nothing of ours.
+*/
+const bridgeUrls = new Set(steamCredentialBridge.match(/https?:\/\/[^\s"'`]+/g) || []);
+if ((steamCredentialBridge.match(/\bfetch\s*\(/g) || []).length !== 1 ||
+    !steamCredentialBridge.includes('fetch(`${STEAM_COMMUNITY_ORIGIN}${TOKEN_PAGE_PATH}`') ||
+    !steamCredentialBridge.includes('var STEAM_COMMUNITY_ORIGIN = "https://steamcommunity.com";') ||
+    !/var TOKEN_PAGE_PATH = "\/[a-z/?=]+";/.test(steamCredentialBridge) ||
+    bridgeUrls.size !== 1 || !bridgeUrls.has('https://steamcommunity.com') ||
+    /\b(?:method|body)\s*:/.test(steamCredentialBridge)) {
+  fail('Steam credential bridge may make exactly one GET, to the Steam page it runs on');
 }
 
 const buffInterceptor = readFileSync(

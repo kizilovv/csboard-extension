@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CSBoard - Tool For CS2 Trading",
-  "version": "1.1.7",
+  "version": "1.1.49",
   "description": "CS2 price comparison, user-confirmed Steam Market tools, and opt-in encrypted portfolio sync.",
   "homepage_url": "https://csboard.com",
   "icons": {
@@ -21,7 +21,11 @@
   "permissions": [
     "storage",
     "unlimitedStorage",
-    "alarms"
+    "alarms",
+    "notifications",
+    "declarativeNetRequestWithHostAccess",
+    "offscreen",
+    "cookies"
   ],
   "host_permissions": [
     "*://steamcommunity.com/*",
@@ -31,6 +35,9 @@
     "https://csfloat.com/*",
     "https://buff.163.com/*",
     "https://*.buff.163.com/*"
+  ],
+  "optional_host_permissions": [
+    "*://*.steampowered.com/*"
   ],
   "externally_connectable": {
     "matches": [
@@ -48,15 +55,30 @@
       "matches": [
         "https://steamcommunity.com/*"
       ],
-      "js": ["src/content-scripts/steam/page-credential-bridge.ts"],
+      "js": [
+        "src/content-scripts/steam/page-credential-bridge.ts"
+      ],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "*://steamcommunity.com/tradeoffer/*"
       ],
-      "js": ["src/content-scripts/steam/trade-offer.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/p2p-send.ts"
+      ],
+      "run_at": "document_end"
+    },
+    {
+      "matches": [
+        "*://steamcommunity.com/tradeoffer/*"
+      ],
+      "js": [
+        "src/content-scripts/steam/trade-offer.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
@@ -64,32 +86,48 @@
         "*://steamcommunity.com/id/*/inventory*",
         "*://steamcommunity.com/profiles/*/inventory*"
       ],
-      "js": ["src/content-scripts/steam/inventory.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/inventory.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "*://steamcommunity.com/market/listings/730/*"
       ],
-      "js": ["src/content-scripts/steam/market.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/market.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "*://steamcommunity.com/*/tradeoffers*"
       ],
-      "js": ["src/content-scripts/steam/trade-offers.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/trade-offers.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "*://steamcommunity.com/market/search*"
       ],
-      "js": ["src/content-scripts/steam/market-search.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/market-search.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
@@ -97,8 +135,12 @@
         "*://steamcommunity.com/market",
         "*://steamcommunity.com/market/"
       ],
-      "js": ["src/content-scripts/steam/market-home.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/market-home.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
@@ -106,8 +148,12 @@
         "*://steamcommunity.com/*/inventoryhistory*",
         "*://steamcommunity.com/*/tradehistory*"
       ],
-      "js": ["src/content-scripts/steam/trade-history.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/trade-history.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
@@ -115,23 +161,33 @@
         "*://steamcommunity.com/id/*",
         "*://steamcommunity.com/profiles/*"
       ],
-      "js": ["src/content-scripts/steam/profile.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/profile.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "*://steamcommunity.com/*/friends*"
       ],
-      "js": ["src/content-scripts/steam/friends.ts"],
-      "css": ["src/styles/csboard-overlay.css"],
+      "js": [
+        "src/content-scripts/steam/friends.ts"
+      ],
+      "css": [
+        "src/styles/csboard-overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "https://csfloat.com/*"
       ],
-      "js": ["src/content-scripts/csfloat/csfloat.ts"],
+      "js": [
+        "src/content-scripts/csfloat/csfloat.ts"
+      ],
       "run_at": "document_start"
     },
     {
@@ -139,8 +195,12 @@
         "https://buff.163.com/*",
         "https://*.buff.163.com/*"
       ],
-      "js": ["src/content-scripts/buff/buff.ts"],
-      "css": ["src/styles/csboard-buff.css"],
+      "js": [
+        "src/content-scripts/buff/buff.ts"
+      ],
+      "css": [
+        "src/styles/csboard-buff.css"
+      ],
       "run_at": "document_start"
     }
   ],
@@ -149,7 +209,8 @@
       "resources": [
         "injectToPage/inventoryExtractor.js",
         "injectToPage/ShowTradeOffer.js",
-        "injectToPage/pageVisitor.js"
+        "injectToPage/pageVisitor.js",
+        "pages/inspect-3d.html"
       ],
       "matches": [
         "*://steamcommunity.com/*"
@@ -176,6 +237,15 @@
     }
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "steamcommunity_ruleset",
+        "enabled": true,
+        "path": "src/steamcommunity_ruleset.json"
+      }
+    ]
   }
 }

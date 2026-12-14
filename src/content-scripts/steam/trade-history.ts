@@ -16,6 +16,7 @@
 
 import { priceEngine } from '../../shared/price-engine';
 import { createLogger } from '../../shared/logger';
+import { whenSiteEnabled } from '../../shared/enhancements';
 
 const logger = createLogger('trade-history');
 
@@ -171,8 +172,11 @@ function init() {
   });
 }
 
+/* The master switch is checked here, once, before anything is drawn. */
+const bootstrap = () => { init(); };
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', () => whenSiteEnabled('steam', bootstrap));
 } else {
-  init();
+  whenSiteEnabled('steam', bootstrap);
 }

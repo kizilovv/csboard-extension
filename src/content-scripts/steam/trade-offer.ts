@@ -15,7 +15,7 @@
 // 8. periodicallyUpdateTotals — updates in-trade totals every 1s
 
 import { priceEngine } from '../../shared/price-engine';
-import { createLogger } from '../../shared/logger';
+import { createLogger, describeError } from '../../shared/logger';
 import { injectScript } from '../../shared/inject';
 import { readSteamPageCredential } from '../../shared/steam-page-credential';
 import {
@@ -29,6 +29,13 @@ import {
 import { getPattern } from '../../shared/patternDetector';
 import { getDopplerInfo } from '../../shared/dopplerPhases';
 import { parseSteamAssetProperties } from '../../shared/steam-asset-properties';
+import { whenSiteEnabled } from '../../shared/enhancements';
+import {
+  buildCsfolderInspectUrl,
+  decorateAccessoryPrices,
+} from '../../shared/inspect-actions';
+import { INSPECT_3D_PAGE, buildInspect3dHref, openInspect3dDialog } from '../../shared/inspect-3d';
+import { guardScamOfferPage } from './p2p-scam-warning';
 
 const logger = createLogger('trade-offer');
 
@@ -1387,7 +1394,6 @@ const setupContextMenu = (): void => {
 const showContextMenu = (x: number, y: number, marketName: string, item?: any): void => {
   document.getElementById('csboard-context-menu')?.remove();
 
-  const encodedName = encodeURIComponent(marketName);
   const price = priceEngine.getPrice(marketName);
   const settings = priceEngine.getSettings();
   const sign = settings.currency === 'USD' ? '$' : settings.currency;
@@ -1405,7 +1411,7 @@ const showContextMenu = (x: number, y: number, marketName: string, item?: any): 
     ${price ? `<div class="csboard-ctx-price">${sign}${price.raw.toFixed(2)}</div>` : ''}
     <div class="csboard-ctx-name">${sanitize(marketName)}</div>
     <div class="csboard-ctx-sep"></div>
-    <a class="csboard-ctx-item" href="https://buff.163.com/market/csgo#tab=selling&page_num=1&search=${encodedName}" target="_blank" rel="noopener noreferrer">
+    <a class="csboard-ctx-item" href="${getBuffLink(marketName, item?.dopplerPhase)}" target="_blank" rel="noopener noreferrer">
       <span class="csboard-ctx-icon">B</span> Lookup on BUFF
     </a>
     <a class="csboard-ctx-item" href="${buildCsfloatUrlForTradeItem(item, marketName)}" target="_blank" rel="noopener noreferrer">
@@ -1498,8 +1504,11 @@ const enrichWithAssetProperties = async (): Promise<void> => {
             data: { steamId: userSteamID, ...(readSteamPageCredential() ?? {}) },
           },
           (response) => {
-            if (chrome.runtime.lastError) { reject(chrome.runtime.lastError.message); return; }
-            if (response?.error) { reject(response.error); return; }
+            if (chrome.runtime.lastError) {
+              reject(new Error(chrome.runtime.lastError.message ?? 'message port closed'));
+              return;
+            }
+            if (response?.error) { reject(new Error(describeError(response.error))); return; }
             resolve(response);
           }
         );
@@ -1509,7 +1518,7 @@ const enrichWithAssetProperties = async (): Promise<void> => {
         logger.info('Enriched OUR items', { apiItems: result.items.length, enriched });
       }
     } catch (err) {
-      logger.warn('Failed to enrich our items', { error: String(err) });
+      logger.warn(`Failed to enrich our items: ${describeError(err)}`);
     }
   }
 
@@ -1563,7 +1572,7 @@ const enrichWithAssetProperties = async (): Promise<void> => {
         }
       }
     } catch (err) {
-      logger.warn('Failed to enrich partner items', { error: String(err) });
+      logger.warn(`Failed to enrich partner items: ${describeError(err)}`);
     }
   }
 
@@ -1743,9 +1752,45 @@ async function init() {
         staticActions.appendChild(a);
       };
 
+      /* The 3D view opens over the page instead of in a tab, so it stays an
+         anchor for keyboard and middle-click, but handles the plain click. */
+      const addDialogLink = (text: string, href: string, onOpen: () => void) => {
+        const a = document.createElement('a');
+        a.textContent = text;
+        a.className = 'popup_menu_item csboard-popup-link';
+        a.href = href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.addEventListener('click', (event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+          event.preventDefault();
+          popup.style.display = 'none';
+          onOpen();
+        });
+        staticActions.appendChild(a);
+      };
+
       const cDPhase = item?.dopplerPhase;
+      const inspectHref = staticActions.querySelector<HTMLAnchorElement>(
+        'a[href*="csgo_econ_action_preview"]',
+      )?.href ?? popup.querySelector<HTMLAnchorElement>(
+        'a[href*="csgo_econ_action_preview"]',
+      )?.href;
+      const viewer3dHref = inspectHref
+        ? buildInspect3dHref(inspectHref, chrome.runtime.getURL(INSPECT_3D_PAGE))
+        : null;
+      if (viewer3dHref) {
+        addDialogLink('View in 3D', viewer3dHref, () => openInspect3dDialog(viewer3dHref, itemName));
+      }
+      const screenshotHref = inspectHref ? buildCsfolderInspectUrl(inspectHref) : null;
+      if (screenshotHref) addLink('Get screenshot', screenshotHref);
       addLink('Lookup on BUFF', getBuffLink(itemName, cDPhase));
       addLink('Lookup on CSFloat', buildCsfloatUrlForTradeItem(item, itemName));
+      addLink('Lookup on CSBOARD', getCsboardLink(itemName, cDPhase));
+      decorateAccessoryPrices(popup, (name) => priceEngine.getPrice(name));
+      setTimeout(() => {
+        decorateAccessoryPrices(popup, (name) => priceEngine.getPrice(name));
+      }, 250);
     }, 100);
   });
 
@@ -1787,8 +1832,21 @@ async function init() {
   logger.info('Trade offer page ready');
 }
 
+/* The master switch is checked here, once, before anything is drawn. */
+const bootstrap = () => { init().catch(() => {}); };
+
+/*
+  The scam warning starts OUTSIDE the switch: it guards a sold skin, not a
+  decoration. See p2p-scam-warning.ts.
+*/
+const startScamGuard = () => { guardScamOfferPage(); };
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => init().catch(() => {}));
+  document.addEventListener('DOMContentLoaded', () => {
+    startScamGuard();
+    whenSiteEnabled('steam', bootstrap);
+  });
 } else {
-  init().catch(() => {});
+  startScamGuard();
+  whenSiteEnabled('steam', bootstrap);
 }

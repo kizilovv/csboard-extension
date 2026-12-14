@@ -11,13 +11,34 @@ import {
 
 const STEAM_ID = '76561198000000000';
 
-function tokenPage(url: string): Response {
-  const response = new Response(
-    '<div data-loyalty_webapi_token="abcdefghijklmnopqrstuvwxyz123456"></div>',
-    { status: 200 },
-  );
+/** A Steam-shaped token: a JWT naming the account it belongs to and when it dies. */
+function steamJwt(expiresAtMs: number, tag = 'a', steamId: string = STEAM_ID): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${part({ typ: 'JWT', alg: 'EdDSA' })}.` +
+    `${part({ sub: steamId, exp: Math.floor(expiresAtMs / 1_000) })}.${tag.repeat(40)}`;
+}
+
+/** One that outlives any clock a test sets. */
+function liveJwt(tag: string): string {
+  return steamJwt(4_000_000_000_000, tag);
+}
+
+/** The store's points-shop config, where the token lives since 2026-11-25. */
+function storeConfig(url: string, data: unknown): Response {
+  const response = new Response(JSON.stringify({ success: 1, data }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
   Object.defineProperty(response, 'url', { value: url });
   return response;
+}
+
+function tokenPageWith(url: string, token: string): Response {
+  return storeConfig(url, { webapi_token: token });
+}
+
+function tokenPage(url: string): Response {
+  return tokenPageWith(url, liveJwt('p'));
 }
 
 function rawOffer(offerId: number, createdAt: number): Record<string, unknown> {
@@ -67,7 +88,7 @@ test('Steam trade history uses post-trade ids only for received items', async ()
   };
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     assert.match(url, /IEconService\/GetTradeHistory\/v1/);
     return new Response(JSON.stringify({
       response: {
@@ -94,10 +115,15 @@ test('Steam trade history uses post-trade ids only for received items', async ()
     instanceId: '0',
     amount: '1',
   });
+  // The post-trade pair is the item's identity; the id it carried in the
+  // GIVER's inventory rides alongside, because that is the id a csboard order
+  // names its skin by and the buyer's history is how a delivery gets proven
+  // when the seller's browser is shut.
   assert.deepEqual(result.trades[0]?.itemsReceived[0], {
     appId: '730',
     contextId: '16',
     assetId: '902',
+    originalAssetId: '202',
     classId: '100',
     instanceId: '0',
     amount: '1',
@@ -116,7 +142,7 @@ test('Steam trade facts retain the trusted icon needed for exact phase identity'
   const iconPath = `phaseEvidence_${'a'.repeat(80)}/96fx96f`;
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     return new Response(JSON.stringify({
       response: {
         descriptions: [{
@@ -210,22 +236,16 @@ test('a first-party token remains memory-usable across the hourly sync boundary'
 
 test('explicit token refresh replaces the private credential without exposing it', async () => {
   const oldToken = 'a'.repeat(40);
-  const freshToken = 'b'.repeat(40);
+  const freshToken = liveJwt('b');
   const requestedApiTokens: string[] = [];
   let tokenPageReads = 0;
   const provider = createSteamReadSessionProvider({
     steamId: STEAM_ID,
     fetchImpl: (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.startsWith('https://steamcommunity.com/')) {
+      if (url.startsWith('https://store.steampowered.com/')) {
         tokenPageReads += 1;
-        const response = new Response(
-          `<script>var g_steamID = "${STEAM_ID}";</script>` +
-          `<div data-loyalty_webapi_token="${freshToken}"></div>`,
-          { status: 200 },
-        );
-        Object.defineProperty(response, 'url', { value: url });
-        return response;
+        return tokenPageWith(url, freshToken);
       }
       requestedApiTokens.push(new URL(url).searchParams.get('access_token') ?? '');
       return new Response(JSON.stringify({
@@ -241,6 +261,141 @@ test('explicit token refresh replaces the private credential without exposing it
   assert.equal(tokenPageReads, 1);
   assert.deepEqual(requestedApiTokens, [freshToken]);
   assert.equal('accessToken' in provider, false);
+});
+
+const EMPTY_HISTORY = JSON.stringify({
+  response: { trades: [], descriptions: [], more: false, total_trades: 0 },
+});
+
+test('a page token past its own expiry is not accepted, however recently it was offered', async () => {
+  // 2026-10-02: a Steam tab open since the day before kept offering the token
+  // it loaded with. The worker stamped it fresh on every offer and every read
+  // answered 403 for three hours, with the browser open and signed in.
+  const now = 2_000_000_000_000;
+  const dead = steamJwt(now - 60 * 60_000, 'd');
+  const fresh = steamJwt(now + 20 * 60 * 60_000, 'f');
+  const sentTokens: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    now: () => now,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://store.steampowered.com/')) return tokenPageWith(url, fresh);
+      sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+      return new Response(EMPTY_HISTORY, { status: 200 });
+    }) as typeof fetch,
+  });
+
+  provider.offerAccessToken(dead, STEAM_ID);
+  assert.equal(provider.hasUsableAccessToken?.(), false);
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(sentTokens, [fresh]);
+});
+
+test('a token that expires while held stops being usable without asking Steam', () => {
+  let now = 2_000_000_000_000;
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    now: () => now,
+    fetchImpl: (async () => {
+      throw new Error('network must not be touched by the memory-only status check');
+    }) as typeof fetch,
+  });
+  provider.offerAccessToken(steamJwt(now + 10 * 60_000), STEAM_ID);
+  assert.equal(provider.hasUsableAccessToken?.(), true);
+
+  now += 11 * 60_000;
+  assert.equal(provider.hasUsableAccessToken?.(), false);
+});
+
+test('a token Steam refused is not taken back from a page', async () => {
+  // No expiry to read here: Steam's answer is the only evidence, and it has to
+  // be enough. The tab keeps offering the same token; the mint has a new one.
+  const refused = 'r'.repeat(40);
+  const minted = liveJwt('m');
+  const sentTokens: string[] = [];
+  let pageAsks = 0;
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    requestFirstPartyCredential: async () => {
+      pageAsks += 1;
+      return { token: refused, steamId: STEAM_ID };
+    },
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://store.steampowered.com/')) return tokenPageWith(url, minted);
+      const token = new URL(url).searchParams.get('access_token') ?? '';
+      sentTokens.push(token);
+      return token === refused
+        ? new Response('', { status: 403 })
+        : new Response(EMPTY_HISTORY, { status: 200 });
+    }) as typeof fetch,
+  });
+  provider.offerAccessToken(refused, STEAM_ID);
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(sentTokens, [refused, minted]);
+  assert.equal(pageAsks, 1);
+
+  // The tab offers it again four minutes later, as it always did.
+  provider.offerAccessToken(refused, STEAM_ID);
+  await provider.readRecentTrades(1);
+  assert.deepEqual(sentTokens, [refused, minted, minted]);
+});
+
+test('a refusal Steam does not repeat is forgotten', async () => {
+  const token = liveJwt('t');
+  let apiCalls = 0;
+  let pageReads = 0;
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://store.steampowered.com/')) {
+        pageReads += 1;
+        return tokenPageWith(url, token);
+      }
+      if (url.startsWith('https://login.steampowered.com/')) return new Response('', { status: 404 });
+      apiCalls += 1;
+      // One 403 out of nowhere, then Steam is itself again.
+      return apiCalls === 1
+        ? new Response('', { status: 403 })
+        : new Response(EMPTY_HISTORY, { status: 200 });
+    }) as typeof fetch,
+  });
+  provider.offerAccessToken(token, STEAM_ID);
+
+  await provider.readRecentTrades(1);
+  assert.equal(provider.hasUsableAccessToken?.(), true);
+
+  await provider.readRecentTrades(1);
+  assert.equal(apiCalls, 3);
+  assert.equal(pageReads, 1);
+});
+
+test('while Steam refuses the session own token, the page is minted once a minute, not per read', async () => {
+  let now = 2_000_000_000_000;
+  const token = liveJwt('s');
+  let pageReads = 0;
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    now: () => now,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://store.steampowered.com/')) {
+        pageReads += 1;
+        return tokenPageWith(url, token);
+      }
+      return new Response('', { status: 403 });
+    }) as typeof fetch,
+  });
+
+  for (let read = 0; read < 3; read += 1) {
+    await assert.rejects(provider.readRecentTrades(1), /INVALID_PAYLOAD/);
+    now += 5_000;
+  }
+  assert.equal(pageReads, 1);
 });
 
 test('accepted Steam offers use post-trade ids only for received items', async () => {
@@ -259,7 +414,7 @@ test('accepted Steam offers use post-trade ids only for received items', async (
   };
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     assert.match(url, /IEconService\/GetTradeOffers\/v1/);
     return new Response(JSON.stringify({
       response: {
@@ -285,45 +440,11 @@ test('accepted Steam offers use post-trade ids only for received items', async (
     appId: '730',
     contextId: '16',
     assetId: '904',
+    originalAssetId: '404',
     classId: '100',
     instanceId: '0',
     amount: '1',
   });
-});
-
-test('accepted Steam offers omit zero timestamp sentinels and preserve positive epoch seconds', async () => {
-  const offers = [
-    { ...rawOffer(31, 1_700_000_031), expiration_time: 0, escrow_end_date: 0 },
-    { ...rawOffer(32, 1_700_000_032), expiration_time: '0', escrow_end_date: '0' },
-    {
-      ...rawOffer(33, 1_700_000_033),
-      expiration_time: 1_800_000_032,
-      escrow_end_date: 1_800_000_033,
-    },
-  ];
-  const fetchImpl = (async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
-    assert.match(url, /IEconService\/GetTradeOffers\/v1/);
-    return new Response(JSON.stringify({
-      response: {
-        descriptions: [],
-        trade_offers_received: offers,
-        trade_offers_sent: [],
-      },
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }) as typeof fetch;
-
-  const result = await createSteamReadSessionProvider({ steamId: STEAM_ID, fetchImpl })
-    .readTradeOffers();
-  const byOfferId = new Map(result.offers.map((offer) => [offer.offerId, offer]));
-
-  assert.equal(Object.hasOwn(byOfferId.get('31') ?? {}, 'escrowEndAt'), false);
-  assert.equal(Object.hasOwn(byOfferId.get('32') ?? {}, 'escrowEndAt'), false);
-  assert.equal(byOfferId.get('33')?.escrowEndAt, 1_800_000_033);
-  assert.equal(Object.hasOwn(byOfferId.get('31') ?? {}, 'expiresAt'), false);
-  assert.equal(Object.hasOwn(byOfferId.get('32') ?? {}, 'expiresAt'), false);
-  assert.equal(byOfferId.get('33')?.expiresAt, 1_800_000_032);
 });
 
 test('Steam offer read returns the deterministic newest 1,000 with a safe warning', async () => {
@@ -333,7 +454,7 @@ test('Steam offer read returns the deterministic newest 1,000 with a safe warnin
   );
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     assert.match(url, /IEconService\/GetTradeOffers\/v1/);
     return new Response(JSON.stringify({
       response: {
@@ -368,7 +489,7 @@ test('Steam offer read returns the deterministic newest 1,000 with a safe warnin
 test('Steam offer read omits the warning when the complete result is within the cap', async () => {
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     return new Response(JSON.stringify({
       response: {
         descriptions: [],
@@ -386,6 +507,58 @@ test('Steam offer read omits the warning when the complete result is within the 
   assert.equal(result.offers[0]?.marketplaceHint, 'buff163');
 });
 
+test('Steam offer read omits invalid optional timestamps before portfolio validation', async () => {
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
+    return new Response(JSON.stringify({
+      response: {
+        descriptions: [],
+        trade_offers_received: [
+          {
+            ...rawOffer(7, 1_700_000_007),
+            expiration_time: null,
+            escrow_end_date: '1800000007',
+          },
+          {
+            ...rawOffer(8, 1_700_000_008),
+            expiration_time: '1800000008',
+            escrow_end_date: 0,
+          },
+          {
+            ...rawOffer(9, 1_700_000_009),
+            expiration_time: '',
+            escrow_end_date: null,
+          },
+          {
+            ...rawOffer(10, 1_700_000_010),
+            expiration_time: 10_000_000_000,
+            escrow_end_date: 1_800_000_010_000,
+          },
+        ],
+        trade_offers_sent: [],
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  const result = await createSteamReadSessionProvider({ steamId: STEAM_ID, fetchImpl })
+    .readTradeOffers();
+
+  assert.deepEqual(
+    result.offers.map(({ offerId, expiresAt, escrowEndAt }) => ({
+      offerId,
+      expiresAt,
+      escrowEndAt,
+    })),
+    [
+      { offerId: '10', expiresAt: undefined, escrowEndAt: undefined },
+      { offerId: '9', expiresAt: undefined, escrowEndAt: undefined },
+      { offerId: '8', expiresAt: 1_800_000_008, escrowEndAt: undefined },
+      { offerId: '7', expiresAt: undefined, escrowEndAt: 1_800_000_007 },
+    ],
+  );
+});
+
 test('Steam offer cap and warning count accepted rows only', async () => {
   const ignoredOffers = Array.from(
     { length: MAX_PORTFOLIO_OFFERS_PER_RUN + 2 },
@@ -396,7 +569,7 @@ test('Steam offer cap and warning count accepted rows only', async () => {
   );
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     return new Response(JSON.stringify({
       response: {
         descriptions: [],
@@ -432,7 +605,7 @@ test('Steam offer read derives only an allowlisted marketplace hint and never up
   ];
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     return new Response(JSON.stringify({
       response: {
         descriptions: [],
@@ -532,7 +705,7 @@ test('Steam portfolio offer read ignores non-accepted rows before touching priva
 test('Steam portfolio offer read skips malformed non-accepted rows before accepted-only validation', async () => {
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     return new Response(JSON.stringify({
       response: {
         descriptions: [],
@@ -558,7 +731,7 @@ test('Steam inventory read recovers the trade-hold end from the owner-only descr
   const HOLD_ENDS_AT = 1_786_384_800;
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) return tokenPage(url);
+    if (url.startsWith('https://store.steampowered.com/')) return tokenPage(url);
     return new Response(JSON.stringify({
       response: {
         assets: [
@@ -690,4 +863,377 @@ test('Steam inventory read accepts asset_properties object maps keyed by asset i
 
   assert.equal(item?.floatValue, 0.31492);
   assert.equal(item?.paintSeed, 581);
+});
+
+/* ── where the token comes from (2026-11-25: Steam took it out of its pages) ── */
+
+const STORE_CONFIG_URL = 'https://store.steampowered.com/pointssummary/ajaxgetasyncconfig';
+const STORE_HOME_URL = 'https://store.steampowered.com/';
+
+function reasonOf(error: unknown): unknown {
+  return (error as { safeContext?: Record<string, unknown> }).safeContext?.['reason'];
+}
+
+test('the token is minted from the store config, never from a community page', async () => {
+  const token = liveJwt('k');
+  const asked: string[] = [];
+  const sentTokens: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('https://api.steampowered.com/')) {
+        sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return new Response(EMPTY_HISTORY, { status: 200 });
+      }
+      asked.push(url);
+      assert.equal(init?.credentials, 'include');
+      return tokenPageWith(url, token);
+    }) as typeof fetch,
+  });
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(asked, [STORE_CONFIG_URL]);
+  assert.deepEqual(sentTokens, [token]);
+});
+
+test('a store token issued to another Steam account is refused', async () => {
+  const other = steamJwt(4_000_000_000_000, 'o', '76561198000000009');
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      assert.ok(url.startsWith('https://store.steampowered.com/'), 'nothing may be read with that token');
+      return tokenPageWith(url, other);
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(provider.readRecentTrades(1), (error) => {
+    assert.equal(reasonOf(error), 'steam-account-mismatch');
+    return true;
+  });
+  assert.equal(provider.hasUsableAccessToken?.(), false);
+});
+
+test('a store token that names no account is refused', async () => {
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      assert.ok(url.startsWith('https://store.steampowered.com/'));
+      return tokenPageWith(url, 'n'.repeat(40));
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(provider.readRecentTrades(1), (error) => {
+    assert.equal(reasonOf(error), 'steam-session-unavailable');
+    return true;
+  });
+});
+
+test('when Steam will not renew the store login, the old page load is tried, then the store is asked again', async () => {
+  const token = liveJwt('w');
+  const asked: string[] = [];
+  let renewed = false;
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.steampowered.com/')) {
+        return new Response(EMPTY_HISTORY, { status: 200 });
+      }
+      asked.push(url);
+      if (url === LOGIN_REFRESH_URL) return jsonResponse({ success: false });
+      if (url === STORE_HOME_URL) {
+        renewed = true;
+        return new Response('<html></html>', { status: 200 });
+      }
+      // Steam's signed-out answer is an empty list where the object should be.
+      return renewed ? tokenPageWith(url, token) : storeConfig(url, []);
+    }) as typeof fetch,
+  });
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(asked, [STORE_CONFIG_URL, LOGIN_REFRESH_URL, STORE_HOME_URL, STORE_CONFIG_URL]);
+});
+
+/* ── Steam's own renewal (2026-11-26: the page load renewed nothing) ── */
+
+const LOGIN_REFRESH_URL = 'https://login.steampowered.com/jwt/ajaxrefresh';
+const STORE_SETTOKEN_URL = 'https://store.steampowered.com/login/settoken';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function loginGrant(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    success: true,
+    login_url: STORE_SETTOKEN_URL,
+    steamID: STEAM_ID,
+    nonce: 'nonce-value',
+    redir: 'https://store.steampowered.com/',
+    auth: 'auth-value',
+    ...overrides,
+  };
+}
+
+test('a store signed out is renewed the way Steam renews it, then asked again', async () => {
+  const token = liveJwt('r');
+  const asked: string[] = [];
+  const bodies: Record<string, URLSearchParams> = {};
+  let renewed = false;
+  const sentTokens: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('https://api.steampowered.com/')) {
+        sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return new Response(EMPTY_HISTORY, { status: 200 });
+      }
+      asked.push(url);
+      if (init?.method === 'POST') {
+        assert.equal(init.credentials, 'include');
+        bodies[url] = new URLSearchParams(String(init.body));
+      }
+      if (url === LOGIN_REFRESH_URL) return jsonResponse(loginGrant());
+      if (url === STORE_SETTOKEN_URL) {
+        renewed = true;
+        // No `prior` token, no token back: only the cookie is renewed.
+        return jsonResponse({ result: 1, rtExpiry: 1_900_000_000 });
+      }
+      return renewed ? tokenPageWith(url, token) : storeConfig(url, []);
+    }) as typeof fetch,
+  });
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(asked, [STORE_CONFIG_URL, LOGIN_REFRESH_URL, STORE_SETTOKEN_URL, STORE_CONFIG_URL]);
+  assert.equal(bodies[LOGIN_REFRESH_URL]?.get('redir'), 'https://store.steampowered.com/');
+  const posted = bodies[STORE_SETTOKEN_URL];
+  assert.equal(posted?.get('nonce'), 'nonce-value');
+  assert.equal(posted?.get('auth'), 'auth-value');
+  assert.equal(posted?.get('steamID'), STEAM_ID);
+  assert.equal(posted?.get('prior'), '');
+  assert.deepEqual(sentTokens, [token]);
+});
+
+test('a token Steam hands back with the renewal is used as it is', async () => {
+  const token = liveJwt('h');
+  const asked: string[] = [];
+  const sentTokens: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.steampowered.com/')) {
+        sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return new Response(EMPTY_HISTORY, { status: 200 });
+      }
+      asked.push(url);
+      if (url === LOGIN_REFRESH_URL) return jsonResponse(loginGrant());
+      if (url === STORE_SETTOKEN_URL) return jsonResponse({ result: 1, token, rtExpiry: 1_900_000_000 });
+      return storeConfig(url, []);
+    }) as typeof fetch,
+  });
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(asked, [STORE_CONFIG_URL, LOGIN_REFRESH_URL, STORE_SETTOKEN_URL]);
+  assert.deepEqual(sentTokens, [token]);
+});
+
+test('a renewal grant for another account, or aimed anywhere but the store, is never posted', async () => {
+  for (const grant of [
+    loginGrant({ steamID: '76561198000000009' }),
+    loginGrant({ login_url: 'https://steamcommunity.com/login/settoken' }),
+    loginGrant({ login_url: 'https://evil.example/login/settoken' }),
+  ]) {
+    const asked: string[] = [];
+    const provider = createSteamReadSessionProvider({
+      steamId: STEAM_ID,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        asked.push(url);
+        if (url === LOGIN_REFRESH_URL) return jsonResponse(grant);
+        if (url === STORE_HOME_URL) return new Response('<html></html>', { status: 200 });
+        return storeConfig(url, []);
+      }) as typeof fetch,
+    });
+    await assert.rejects(provider.readRecentTrades(1), (error) => {
+      assert.equal(reasonOf(error), 'steam-session-unavailable');
+      assert.equal(
+        (error as { safeContext?: Record<string, unknown> }).safeContext?.['renewal'],
+        'refused',
+      );
+      return true;
+    });
+    assert.ok(!asked.some((url) => url.includes('/login/settoken')), `posted a grant: ${asked.join(' ')}`);
+  }
+});
+
+test('the token Steam refused, handed back by the store, is replaced by a renewal', async () => {
+  let now = 2_000_000_000_000;
+  const stale = liveJwt('s');
+  const fresh = liveJwt('f');
+  let renewed = false;
+  const sentTokens: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    now: () => now,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.steampowered.com/')) {
+        const token = new URL(url).searchParams.get('access_token') ?? '';
+        sentTokens.push(token);
+        return token === stale
+          ? new Response('', { status: 403 })
+          : new Response(EMPTY_HISTORY, { status: 200 });
+      }
+      if (url === LOGIN_REFRESH_URL) return jsonResponse(loginGrant());
+      if (url === STORE_SETTOKEN_URL) {
+        renewed = true;
+        return jsonResponse({ result: 1, rtExpiry: 1_900_000_000 });
+      }
+      return tokenPageWith(url, renewed ? fresh : stale);
+    }) as typeof fetch,
+  });
+
+  // The first pass: the store's token is refused twice inside the minute.
+  await assert.rejects(provider.readRecentTrades(1), /INVALID_PAYLOAD/);
+  // The next pass: the store offers the same refused token, so it is renewed.
+  now += 3 * 60_000;
+  await provider.readRecentTrades(1);
+  assert.deepEqual(sentTokens, [stale, stale, fresh]);
+});
+
+test('a store that stays signed out is reported as no session, and its page is not loaded on every pass', async () => {
+  let now = 2_000_000_000_000;
+  const asked: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    now: () => now,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      asked.push(url);
+      if (url === STORE_HOME_URL) return new Response('<html></html>', { status: 200 });
+      return storeConfig(url, []);
+    }) as typeof fetch,
+  });
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    await assert.rejects(provider.readRecentTrades(1), (error) => {
+      assert.equal(reasonOf(error), 'steam-session-unavailable');
+      return true;
+    });
+    now += 3 * 60_000;
+  }
+  assert.equal(asked.filter((url) => url === STORE_HOME_URL).length, 1);
+
+  now += 30 * 60_000;
+  await assert.rejects(provider.readRecentTrades(1), /INVALID_PAYLOAD/);
+  assert.equal(asked.filter((url) => url === STORE_HOME_URL).length, 2);
+});
+
+test('a store answer that is not the config says so, not "signed out"', async () => {
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      // Steam's renewal is tried and goes nowhere; everything on the store is a page.
+      if (url === LOGIN_REFRESH_URL) return new Response('', { status: 404 });
+      assert.ok(url.startsWith('https://store.steampowered.com/'), url);
+      return new Response('<!DOCTYPE html><html></html>', { status: 200 });
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(provider.readRecentTrades(1), (error) => {
+    assert.equal(reasonOf(error), 'steam-store-config-unreadable');
+    return true;
+  });
+});
+
+function communityPage(url: string, body: string): Response {
+  const response = new Response(body, { status: 200 });
+  Object.defineProperty(response, 'url', { value: url });
+  return response;
+}
+
+test('without the store access the store is never asked, and a signed-in page with no token names the missing access', async () => {
+  const asked: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    hasStoreAccess: async () => false,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      asked.push(url);
+      // What every community page looks like since 2026-11-25.
+      return communityPage(url, `<script>var g_steamID = "${STEAM_ID}"; g_wapitExpiry = 1795000000;</script>`);
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(provider.readRecentTrades(1), (error) => {
+    assert.equal(reasonOf(error), 'steam-store-access-missing');
+    return true;
+  });
+  assert.deepEqual(asked, ['https://steamcommunity.com/']);
+});
+
+test('without the store access a community page that still carries the token is used', async () => {
+  const token = liveJwt('c');
+  const sentTokens: string[] = [];
+  const provider = createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    hasStoreAccess: async () => false,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.steampowered.com/')) {
+        sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return new Response(EMPTY_HISTORY, { status: 200 });
+      }
+      assert.equal(url, 'https://steamcommunity.com/');
+      return communityPage(
+        url,
+        `<script>var g_steamID = "${STEAM_ID}";</script>` +
+        `<div data-loyalty_webapi_token="&quot;${token}&quot;"></div>`,
+      );
+    }) as typeof fetch,
+  });
+
+  await provider.readRecentTrades(1);
+  assert.deepEqual(sentTokens, [token]);
+});
+
+test('the store renewal gate outlives the provider, as it must outlive the worker', async () => {
+  let now = 2_000_000_000_000;
+  let stored = 0;
+  const storeRenewClock = {
+    read: async () => stored,
+    write: async (at: number) => { stored = at; },
+  };
+  const renewals: string[] = [];
+  const make = () => createSteamReadSessionProvider({
+    steamId: STEAM_ID,
+    now: () => now,
+    storeRenewClock,
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === LOGIN_REFRESH_URL || url === STORE_HOME_URL) renewals.push(url);
+      if (url === LOGIN_REFRESH_URL) return jsonResponse({ success: false });
+      if (url === STORE_HOME_URL) return new Response('<html></html>', { status: 200 });
+      return storeConfig(url, []);
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(make().readRecentTrades(1), /INVALID_PAYLOAD/);
+  assert.deepEqual(renewals, [LOGIN_REFRESH_URL, STORE_HOME_URL]);
+  // The worker was stopped; the next pass builds a new provider three minutes later.
+  now += 3 * 60_000;
+  await assert.rejects(make().readRecentTrades(1), /INVALID_PAYLOAD/);
+  assert.equal(renewals.length, 2);
+  now += 10 * 60_000;
+  await assert.rejects(make().readRecentTrades(1), /INVALID_PAYLOAD/);
+  assert.equal(renewals.length, 4);
 });

@@ -25,6 +25,14 @@ import { getPattern } from '../../shared/patternDetector';
 import { getDopplerInfo } from '../../shared/dopplerPhases';
 import { setupSellUi, injectSellPanel, repaintSellSelection } from './sell-ui';
 import { parseSteamAssetProperties } from '../../shared/steam-asset-properties';
+import { whenSiteEnabled } from '../../shared/enhancements';
+import {
+  buildCsfolderInspectUrl,
+  decorateAccessoryPrices,
+  upsertCsfolderScreenshotAction,
+} from '../../shared/inspect-actions';
+import { MARKETPLACE_BRAND_ICON_DATA_URLS } from '../../shared/marketplace-brand-icons';
+import { resolveInventoryLookupItem } from '../../shared/inventory-lookup';
 
 const logger = createLogger('inventory');
 
@@ -381,26 +389,26 @@ const updateValuationBanner = (): void => {
   banner.id = 'csboard-valuation';
   banner.className = 'csboard-valuation-bar';
   banner.innerHTML = `
-    <span>CSBOARD</span> —
-    Value: <span class="csboard-val-price">${valueText}</span> ·
-    Source: <span class="csboard-val-source">${settings.priceSource}</span> ·
-    Items: <strong>${items.length}</strong>
+    <span class="csb-wordmark">CSBOARD</span>
+    <span class="csb-stat"><span class="csb-stat-k">Value</span><b class="csboard-val-price">${valueText}</b></span>
+    <span class="csb-stat"><span class="csb-stat-k">Items</span><b>${items.length}</b></span>
+    <span class="csb-stat"><span class="csb-stat-k">Source</span><b class="csboard-val-source">${settings.priceSource}</b></span>
   `;
 
   ensureHeaderBar()?.appendChild(banner);
 };
 
-// One persistent flex container that holds both the valuation banner and the
-// sorting dropdown, sitting just below the "COUNTER-STRIKE 2" page logo so it
-// never pushes the right-side item info panel down.
+// One persistent plate that holds the valuation banner, the sorting dropdown
+// and the mass-sell toolbar, sitting just below the "COUNTER-STRIKE 2" page
+// logo so it never pushes the right-side item info panel down. The three
+// parts are mounted at different moments; the stylesheet fixes their order.
 const ensureHeaderBar = (): HTMLElement | null => {
   let bar = document.getElementById('csboard-header-bar') as HTMLElement | null;
   if (bar?.isConnected) return bar;
 
   bar = document.createElement('div');
   bar.id = 'csboard-header-bar';
-  bar.style.cssText =
-    'display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px; margin:8px 0; padding:0 4px;';
+  bar.className = 'csb-bar';
 
   const anchor =
     document.querySelector('#inventory_logos') ||
@@ -750,9 +758,10 @@ const setupObserver = (): void => {
 };
 
 // ============================================================
-// Lookup links injected next to the "Inspect in Game" button — cs2trader
-// pattern. Survives Steam's right-panel rerenders because we re-run on every
-// click + mutation, dedupe by removing stale .csboard-lookup-inline first.
+// CSFloat 5.17.0 injects a custom element immediately after this same game row
+// and renders its interactive controls in Shadow DOM. Match that proven pattern
+// so Steam's React event delegation sees only our host, not the internal links.
+// We re-run on every click + mutation and remove stale blocks first.
 // ============================================================
 
 // Find every "anchor row" we can attach the lookup block beside. We support
@@ -764,26 +773,23 @@ const setupObserver = (): void => {
 //
 // Each entry returned describes WHERE to insert the lookup block AND WHICH
 // item name to use, so we don't depend on now-removed selectors.
-type LookupAnchor = { row: Element; itemName: string; assetId?: string };
-
-const getAssetIdFromInspectHref = (href: string): string | undefined => {
-  let normalizedHref = href;
-  try {
-    normalizedHref = decodeURIComponent(href);
-  } catch {
-    // A malformed third-party href is not a reason to break the generic link.
-  }
-  return normalizedHref.match(/A(\d+)D/i)?.[1];
+type LookupAnchor = {
+  row: Element;
+  itemName: string;
+  inspectLink?: HTMLAnchorElement;
+  inspectHref?: string;
 };
 
-const findInspectAssetIdNear = (element: Element): string | undefined => {
+const STEAM_INSPECT_SELECTOR =
+  'a[href^="steam://"][href*="csgo_econ_action_preview"]';
+
+const findInspectLinkNear = (element: Element): HTMLAnchorElement | undefined => {
   let scope: Element | null = element;
   for (let depth = 0; scope && scope !== document.body && depth < 8; depth += 1) {
-    const inspectLink = scope.matches('a[href*="csgo_econ_action_preview"]')
+    const inspectLink = scope.matches(STEAM_INSPECT_SELECTOR)
       ? scope as HTMLAnchorElement
-      : scope.querySelector<HTMLAnchorElement>('a[href*="csgo_econ_action_preview"]');
-    const assetId = inspectLink ? getAssetIdFromInspectHref(inspectLink.href) : undefined;
-    if (assetId) return assetId;
+      : scope.querySelector<HTMLAnchorElement>(STEAM_INSPECT_SELECTOR);
+    if (inspectLink?.href) return inspectLink;
     scope = scope.parentElement;
   }
   return undefined;
@@ -814,15 +820,19 @@ const findLookupAnchors = (): LookupAnchor[] => {
     if (!itemName) return;
 
     seen.add(row);
-    const assetId = findInspectAssetIdNear(row);
-    out.push(assetId ? { row, itemName, assetId } : { row, itemName });
+    const inspectLink = findInspectLinkNear(row);
+    const inspectHref = inspectLink?.href;
+    out.push({
+      row,
+      itemName,
+      ...(inspectLink ? { inspectLink } : {}),
+      ...(inspectHref ? { inspectHref } : {}),
+    });
   });
 
   // Fallback: the "Inspect in Game" button. Matches both new and old UIs.
   if (out.length === 0) {
-    document.querySelectorAll<HTMLAnchorElement>(
-      'a[href*="csgo_econ_action_preview"]'
-    ).forEach((btn) => {
+    document.querySelectorAll<HTMLAnchorElement>(STEAM_INSPECT_SELECTOR).forEach((btn) => {
       const wrapper = btn.parentElement;
       if (!wrapper || seen.has(wrapper)) return;
 
@@ -838,33 +848,83 @@ const findLookupAnchors = (): LookupAnchor[] => {
       if (!itemName) return;
 
       seen.add(wrapper);
-      const assetId = getAssetIdFromInspectHref(btn.href);
-      out.push(assetId ? { row: wrapper, itemName, assetId } : { row: wrapper, itemName });
+      out.push({
+        row: wrapper,
+        itemName,
+        inspectLink: btn,
+        inspectHref: btn.href,
+      });
     });
   }
 
   return out;
 };
 
-const buildLookupBlock = (item: any, itemName: string): HTMLDivElement => {
+const MARKETPLACE_ACTIONS_CLASS = 'csboard-marketplace-actions-v119';
+
+type MarketplaceAction = {
+  key: 'buff' | 'csfloat' | 'csboard';
+  href: string;
+  ariaLabel: string;
+};
+
+const marketplaceActionsFor = (item: any, itemName: string): MarketplaceAction[] => {
   const dPhase = item?.dopplerPhase as string | undefined;
   // Use the matched item's canonical market_hash_name (carries wear + StatTrak™/
   // Souvenir) — the DOM-scraped `itemName` is the display title and often drops
   // the wear/quality, which produced wear-less Buff/CSFloat/CSBOARD links.
   const linkName = (item?.market_hash_name as string) || itemName;
-  const buffHref = getBuffLink(linkName, dPhase);
-  const csfloatHref = buildCsfloatUrlForInventoryItem(item, linkName);
-  const csboardHref = getCsboardLink(linkName, dPhase);
+  return [
+    { key: 'buff', href: getBuffLink(linkName, dPhase), ariaLabel: 'Open on BUFF' },
+    {
+      key: 'csfloat',
+      href: buildCsfloatUrlForInventoryItem(item, linkName),
+      ariaLabel: 'Open on CSFloat',
+    },
+    { key: 'csboard', href: getCsboardLink(linkName, dPhase), ariaLabel: 'Open on CSBOARD' },
+  ];
+};
 
+const updateMarketplaceActionLinks = (
+  block: HTMLElement,
+  item: any,
+  itemName: string,
+): boolean => {
+  const linkName = (item?.market_hash_name as string) || itemName;
+  const itemKey = `${item?.assetid || ''}:${linkName}`;
+  const itemChanged = block.dataset.csboardItemKey !== itemKey;
+  block.dataset.csboardItemKey = itemKey;
+
+  marketplaceActionsFor(item, itemName).forEach(({ key, href, ariaLabel }) => {
+    let link = block.querySelector<HTMLAnchorElement>(`[data-csboard-marketplace="${key}"]`);
+    if (!link) {
+      link = document.createElement('a');
+      link.className = `csboard-marketplace-action csboard-marketplace-action--${key}`;
+      link.dataset.csboardMarketplace = key;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      const logo = document.createElement('img');
+      logo.src = MARKETPLACE_BRAND_ICON_DATA_URLS[key];
+      logo.alt = '';
+      logo.draggable = false;
+      logo.setAttribute('aria-hidden', 'true');
+      link.appendChild(logo);
+      block.appendChild(link);
+    }
+    link.href = href;
+    link.ariaLabel = ariaLabel;
+    link.title = ariaLabel;
+  });
+
+  return itemChanged;
+};
+
+const buildLookupBlock = (item: any, itemName: string): HTMLElement => {
   const block = document.createElement('div');
-  block.className = 'csboard-lookup-inline';
-  block.style.cssText =
-    'margin: 8px 0; display: inline-flex; flex-wrap: wrap; gap: 6px; font-size: 12px; padding: 5px 6px; border: 1px solid rgb(56,64,77); background: rgb(43,48,57); border-radius: 3px;';
-  block.innerHTML = `
-    <a href="${buffHref}" target="_blank" rel="noopener noreferrer" style="color:#ffd866; text-decoration:none; padding:2px 6px;">Buff</a>
-    <a href="${csfloatHref}" target="_blank" rel="noopener noreferrer" style="color:#7ec1ff; text-decoration:none; padding:2px 6px;">CSFloat</a>
-    <a href="${csboardHref}" target="_blank" rel="noopener noreferrer" style="color:#9eff9e; text-decoration:none; padding:2px 6px;">CSBOARD</a>
-  `;
+  block.className = MARKETPLACE_ACTIONS_CLASS;
+  block.setAttribute('role', 'group');
+  block.setAttribute('aria-label', 'Marketplace actions');
+  updateMarketplaceActionLinks(block, item, itemName);
   return block;
 };
 
@@ -872,40 +932,74 @@ const injectLookupLinksNearInspect = (_item?: any, _itemName?: string): void => 
   const tryInject = (): boolean => {
     const anchors = findLookupAnchors();
     if (anchors.length === 0) return false;
+    // Steam can expose two matching CS2 rows while it swaps item-detail panes.
+    // Query order follows visual document order, so keep the first visible row
+    // (the upper native game row) and fall back to the first match for old UI.
+    const primaryAnchor = anchors.find(({ row }) => row.getClientRects().length > 0) ?? anchors[0];
+    if (!primaryAnchor) return false;
 
-    // Drop stale blocks anywhere they sit — the right panel can re-render with
-    // entirely different containers, so we don't restrict the cleanup scope.
-    // The sell panel goes with them: it is anchored to a lookup block, and an
-    // orphaned panel would keep selling the previously-open item.
-    document.querySelectorAll('.csboard-lookup-inline, .csboard-sell-panel').forEach((el) => el.remove());
+    // Store 1.1.18 uses this legacy class and deletes/recreates it from its own
+    // MutationObserver. When store + unpacked builds are enabled together, a
+    // shared class makes the two injectors remove each other's live anchors
+    // between pointerdown and click. Remove only the legacy row; the v1.1.19
+    // row has its own class and is updated in place below.
+    document.querySelectorAll('.csboard-lookup-inline').forEach((el) => el.remove());
+    // Clean up duplicates left by an earlier injector pass. Only the action row
+    // directly owned by the selected upper Steam anchor may survive.
+    document.querySelectorAll(`.${MARKETPLACE_ACTIONS_CLASS}`).forEach((block) => {
+      if (block.previousElementSibling !== primaryAnchor.row) {
+        const orphanedSellPanel = block.nextElementSibling;
+        if (orphanedSellPanel?.classList.contains('csboard-sell-panel')) {
+          orphanedSellPanel.remove();
+        }
+        block.remove();
+      }
+    });
 
     // The sell panel is single-instance (it spends real items — two live copies
     // of the same buttons is how you double-list by accident), so it attaches to
     // the first anchor whose item we actually resolved.
     let sellAnchor: { block: Element; item: any } | null = null;
 
-    anchors.forEach(({ row, itemName, assetId }) => {
-      // Skip if we've already injected immediately after this row this pass.
-      const next = row.nextElementSibling as Element | null;
-      if (next?.classList.contains('csboard-lookup-inline')) return;
+    const { row, itemName, inspectLink, inspectHref } = primaryAnchor;
+    if (inspectLink) {
+      const screenshotHref = inspectHref ? buildCsfolderInspectUrl(inspectHref) : null;
+      upsertCsfolderScreenshotAction(inspectLink, screenshotHref);
+    }
 
-      const exactItem = assetId
-        ? items.find((candidate: any) => candidate.assetid === assetId)
-        : undefined;
-      const nameMatches = assetId
-        ? []
-        : items.filter(
-          (candidate: any) =>
-            candidate.market_hash_name === itemName || candidate.name === itemName,
-        );
-      // If the panel does not expose an asset id, metadata is exact only when
-      // the name resolves to one item. Duplicate knives/gloves stay generic.
-      const item = exactItem || (nameMatches.length === 1 ? nameMatches[0] : undefined);
-      const block = buildLookupBlock(item, itemName);
+    const next = row.nextElementSibling as Element | null;
+
+    // Steam's new v2 inspect payload is opaque and no longer includes the old
+    // A<assetid>D token. The selected inventory card still carries the exact
+    // `730_<context>_<asset>` id through `.activeInfo`, so use it before the
+    // unique-name fallback. This preserves the wear suffix needed by buffIds.
+    const activeInventoryElementId = document.querySelector<HTMLElement>(
+      '.item.app730.activeInfo[id]',
+    )?.id;
+    const item = resolveInventoryLookupItem(
+      items,
+      itemName,
+      inspectHref,
+      activeInventoryElementId,
+    );
+    let block: HTMLElement;
+    let shouldRefreshSellPanel = false;
+    if (next?.classList.contains(MARKETPLACE_ACTIONS_CLASS)) {
+      block = next as HTMLElement;
+      shouldRefreshSellPanel = updateMarketplaceActionLinks(block, item, itemName);
+    } else {
+      block = buildLookupBlock(item, itemName);
       row.insertAdjacentElement('afterend', block);
+      shouldRefreshSellPanel = true;
+    }
 
-      if (!sellAnchor && item) sellAnchor = { block, item };
-    });
+    decorateAccessoryPrices(row.parentElement ?? row, (name) =>
+      priceEngine.getPrice(name));
+
+    const hasSellPanel = block.nextElementSibling?.classList.contains('csboard-sell-panel') === true;
+    if (item && (shouldRefreshSellPanel || !hasSellPanel)) {
+      sellAnchor = { block, item };
+    }
 
     if (sellAnchor) {
       const { block, item } = sellAnchor as { block: Element; item: any };
@@ -965,7 +1059,9 @@ const setupLookupObserver = (): void => {
   // Anything we render ourselves must be invisible to this observer, otherwise
   // the sell panel's own async re-renders (loading → priced) retrigger the
   // injector that created it — an endless remove/re-add loop.
-  const OURS = ['csboard-lookup-inline', 'csboard-sell-panel', 'csboard-sell-toasts'];
+  // The legacy class is intentionally excluded: if 1.1.18 injects another old
+  // row, that mutation must wake us so we can remove it without touching v1.1.19.
+  const OURS = [MARKETPLACE_ACTIONS_CLASS, 'csboard-sell-panel', 'csboard-sell-toasts'];
   const isOurs = (n: Node): boolean =>
     n.nodeType === Node.ELEMENT_NODE &&
     OURS.some((c) => (n as Element).classList?.contains(c));
@@ -1000,6 +1096,8 @@ const addRightSideElements = (): void => {
     if (el && el.style.display !== 'none') { panel = el; break; }
   }
   if (!panel) return;
+
+  decorateAccessoryPrices(panel, (name) => priceEngine.getPrice(name));
 
   // Remove old csboard elements
   panel.querySelectorAll('.csboard-upper-module, .csboard-detail-price').forEach(e => e.remove());
@@ -1220,10 +1318,9 @@ const addInventorySortingBar = (): void => {
 
   const bar = document.createElement('div');
   bar.id = 'csboard-inv-sorting';
-  bar.className = 'functionBarRow';
   bar.innerHTML = `
-    <span>Sorting:</span>
-    <select id="csboard_inv_sort_mode">
+    <span class="csb-stat-k">Sort</span>
+    <select id="csboard_inv_sort_mode" class="csb-select">
       <option value="default">Default (position)</option>
       <option value="price_desc">Price (expensive to cheap)</option>
       <option value="price_asc">Price (cheap to expensive)</option>
@@ -1234,7 +1331,7 @@ const addInventorySortingBar = (): void => {
       <option value="tradability_desc">Trade hold (longest first)</option>
       <option value="tradability_asc">Trade hold (shortest first)</option>
     </select>
-    <button id="csboard_inv_sort_save" style="margin-left:4px;cursor:pointer;background:#3d6896;border:1px solid #4b8cbe;color:#c6d4df;padding:2px 8px;border-radius:2px;">Save</button>
+    <button id="csboard_inv_sort_save" class="csboard-save-sort">Save</button>
   `;
 
   // Sit the sorting dropdown next to the valuation banner in the persistent
@@ -1411,8 +1508,11 @@ async function init() {
   logger.info('Inventory page ready');
 }
 
+/* The master switch is checked here, once, before anything is drawn. */
+const bootstrap = () => { init().catch((e) => logger.error('Init failed', { error: String(e) })); };
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => init().catch((e) => logger.error('Init failed', { error: String(e) })));
+  document.addEventListener('DOMContentLoaded', () => whenSiteEnabled('steam', bootstrap));
 } else {
-  init().catch((e) => logger.error('Init failed', { error: String(e) }));
+  whenSiteEnabled('steam', bootstrap);
 }

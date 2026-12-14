@@ -23,6 +23,8 @@ The extension also reads the user's CSBOARD settings when “Follow CSBOARD sett
 
 Steam authenticated read credentials are held only in private memory or `chrome.storage.session` by a fixed-operation provider. On an exact `https://steamcommunity.com` page, a small content script may read the short-lived token already present in Steam's application config and offer it directly to the extension worker. The worker validates the exact HTTPS origin, extension identity and paired Steam account; the token is used only in memory and the resulting automatic sync remains throttled to at most once per hour. Credentials are cleared on browser-session end, unpair, account mismatch and authentication failure. No raw Steam credential is returned to a popup, persisted in `chrome.storage.local`, logged or sent to CSBOARD. For recently accepted offers, the provider may inspect the offer note in memory only to derive an allowlisted `buff163` or `csfloat` marketplace hint; it discards the raw note before returning normalized portfolio data.
 
+Since 1.1.48 the extension holds Chrome's `cookies` permission and uses it to read one cookie: `steamLoginSecure` of `steamcommunity.com`, which is the browser's own Steam sign-in. Steam stopped printing its Web API token on its pages (25.11.2026) and in its store (01.12.2026); the token is part of that cookie's value, and the extension uses it for the fixed Steam reads described here (trade offers, trade history, inventory) and for nothing else. Before using it the extension checks that it belongs to the paired Steam account and has not expired. It is kept only in the worker's private memory and is never written to storage, logged, shown to a page or to the popup, or sent to CSBOARD or anyone else. It travels only to `api.steampowered.com`: as part of those reads, and, when csboard asks for a delivery proof, inside the relayed connection described under that heading below, where the token is withheld from what the notary and csboard receive. Through Chrome's cookies API the extension reads no other cookie of any site, and it writes or deletes none. If the permission is taken away, the token is dropped at once and the cookies API is not used. (Steam's own `sessionid` value is read from the Steam page the user has open, as before, when the user confirms a Steam action there.)
+
 ## Optional portfolio synchronization
 
 When the user pairs a device, enables portfolio uploads and enables one or more sources, manual and automatic sync may transmit these normalized facts:
@@ -77,20 +79,30 @@ CSBOARD gateway logs are limited to bounded request identifiers, a shortened dev
 
 Neither a CSBOARD webpage nor the protected portfolio gateway can invoke Steam selling, offer creation, acceptance, confirmation or cancellation.
 
-## CSBOARD P2P listing publication
+## CSBOARD inventory refresh requests
 
-The popup may show server-evaluated eligibility for assets already synchronized
-to the user's CSBOARD account. After two separate user actions—requesting an
-exact review and confirming it—the extension sends only the operational asset
-ID, asset revision, listing ID when unpublishing, USD minor-unit asking price,
-terms version and a random idempotency key to the normal cookie-authenticated
-CSBOARD listing API. The short-lived intent remains in service-worker memory.
+Listing an item on CSBOARD requires an inventory snapshot the server accepted
+less than five minutes ago, and only a client holding the user's Steam session
+can produce one. `https://csboard.com` and `https://csboard.trade` may
+therefore send two exact, size-bounded messages: one asking the extension to
+run an inventory sync now, and one asking whether a run is in progress. The
+answers are a "started" flag and, for the second, only whether this browser is
+paired and whether a run is idle, running or failed.
 
-This version can publish or unpublish a listing only. It cannot buy, reserve
-funds, create an order, settle money or perform a Steam trade. Those execution
-routes are absent from the version 1.1 extension contract. A lost network
-response is retried only with the same reviewed intent and idempotency key, so
-the extension does not create a second listing to resolve an ambiguous result.
+These requests cannot pair or unpair a device, change which sources are
+enabled, or switch uploads on: an install that is unpaired or has uploads off
+refuses with a status code and syncs nothing. No Steam data is returned to the
+webpage. The snapshot itself travels only over the encrypted gateway described
+above, and the site learns the outcome by re-reading its own server.
+
+Listing publication itself is not part of this extension. Earlier 1.1 builds
+carried a popup panel that could publish or unpublish a CSBOARD listing; it was
+removed in 1.1.6, along with its listing API access. The extension can no
+longer create, modify, buy, reserve, settle or cancel a listing or an order.
+
+## Steam trade offers with CSBOARD chat partners
+
+Since 1.1.49 the extension shows the user's Steam trade offers with the people he talks to in CSBOARD chat inside that chat, for both of them (switch "Steam trades in CSBOARD chat" in the popup, on by default). On its regular pass, at most every ten minutes, or when the user opens a chat thread on `https://csboard.com` (an exact message with no payload, at most once a minute), the extension first asks CSBOARD for the Steam IDs of the user's chat partners of the last 30 days, then reads the user's trade offers of the same 30 days from Steam, and sends to CSBOARD only the offers whose other party is one of those chat partners: the offer id, the partner's Steam ID, whether it was sent or received, its state, its Steam timestamps and trade-hold date, and for each item its asset, class and instance ids, its English market name, its Steam icon path and its rarity. Offers with anyone else are read and discarded in the browser and are never sent, counted or logged. The offer message, the trade id and anything else Steam returns are not sent. CSBOARD shows these offers only in the thread of the two people they are between. Turning the switch off stops the uploads.
 
 ## Storage and control
 
@@ -100,13 +112,14 @@ The popup lets the user disable CSBOARD-settings sync, disable the CSFloat compa
 
 ## Network destinations
 
-- `https://csboard.com` and `https://csboard.trade`: price/rate feeds, optional account settings, encrypted gateway pairing/ingestion, device revoke/status and user-reviewed P2P listing publication.
+- `https://csboard.com` and `https://csboard.trade`: price/rate feeds, optional account settings, encrypted gateway pairing/ingestion and device revoke/status.
 - `https://csfolder.com`: the user-opened portfolio page generates the one-time pairing code and, only after the user's connect click, may send the exact bounded activation message to the installed extension. The extension has no CSFolder host permission and makes no direct authenticated CSFolder request.
-- `https://steamcommunity.com` and `https://api.steampowered.com`: the visible Steam feature, fixed reads and direct user-confirmed Steam actions.
+- `https://steamcommunity.com` and `https://api.steampowered.com`: the visible Steam feature, fixed reads and direct user-confirmed Steam actions. Since 1.1.47 one of those fixed reads is the signed-in account's own "sent trade offers" page (`steamcommunity.com/my/tradeoffers/sent`), asked only while a csboard sale is being tracked and Steam gives no Web API token: the extension takes from it the ids of the offers and how each ended (accepted, declined, cancelled, countered, items unavailable), and reports to csboard only the state of an offer that belongs to a csboard sale, as it does when it reads the same state with the token. When the page shows such an offer in a form this version does not recognise, the status report also carries, for that offer only, its id, the CSS class names of its block on the page and the first 60 characters of Steam's status label for it, so the missing forms can be added; nothing else from the page is sent, and nothing about offers that are not part of a csboard sale.
+- `*.steampowered.com` (optional, granted only from the popup's "Allow" or the same button on csboard): since 1.1.45 the extension asks `store.steampowered.com/pointssummary/ajaxgetasyncconfig` for the signed-in account's Steam Web API token, the one Steam's own pages carried until 25.11.2026 and the one every Steam read here is made with; it is held in the worker's memory only and is never stored, logged or uploaded. The access also lets Steam's own login renewal run through `login.steampowered.com`: when the store answers signed out, since 1.1.46 the extension makes the two requests Steam's own page script makes (`login.steampowered.com/jwt/ajaxrefresh`, then `store.steampowered.com/login/settoken` with what the first one returned), only for the Steam account this browser is linked with. Apart from those requests and a load of the store's front page when Steam does not renew the login, the extension sends nothing there and reads nothing from it.
 - `https://csfloat.com`: overlays on the marketplace page, public metadata and user-opened search links.
 - `https://buff.163.com` and its HTTPS subdomains: opt-in, local-only marketplace display enhancements and user-opened links. No Buff response is sent to CSBOARD.
 
-No other origin may send messages to the extension. CSBOARD origins can request only extension version/capability status. The CSFolder origin can request only the single-use pairing + fixed-source activation described above. Neither surface exposes login state, inventory data, settings, Steam-session status or any Steam write.
+No other origin may send messages to the extension. CSBOARD origins can request only extension version/capability status, an inventory sync run, and that run's state. Since version 1.1.26 the status answer also carries one word saying whether the extension's last check found a Steam login in this browser (`ok`, `missing` or `unknown`), so the site can tell the user to log into Steam; it never carries the Steam account, cookies or tokens. The CSFolder origin can request only the single-use pairing + fixed-source activation described above. Neither surface exposes Steam account identity or credentials, inventory data, settings or any Steam write.
 
 ## Permissions
 
@@ -114,11 +127,18 @@ No other origin may send messages to the extension. CSBOARD origins can request 
 |---|---|
 | `storage`, `unlimitedStorage` | Local public price cache, settings, bounded outbox/status and session-only credential state |
 | `alarms` | Manifest V3-safe price refresh, automatic portfolio sync about once per hour after explicit opt-in, and bounded retry scheduling |
+| `notifications` | A desktop notification when one of your own sales needs you — the item name and a link to that order. No page content is read and nothing is sent anywhere; the notification is raised locally from the sales list your own csboard session returns. Switch it off in the extension settings. |
+| `cookies` | Reading one cookie, `steamLoginSecure` of `steamcommunity.com`, for the Steam Web API token it carries (see «Local page access»). It stays in the browser: kept in memory only, sent only to `api.steampowered.com`, never stored, logged or sent to CSBOARD. No other cookie is read and none is written |
+| `offscreen` | A hidden extension page that hosts the worker threads of the bundled TLSNotary prover (WebAssembly). It is opened only while a delivered sale of yours is being proved to csboard and closed right after; it shows nothing and reads no page |
 | Declared host permissions | Run only the documented Steam/CSFloat/opt-in Buff163 features and communicate with the two CSBOARD production origins |
+
+### Proof of delivery for your own sales
+
+When csboard asks the extension to prove that one of your P2P sales was delivered, the extension asks Steam for that one trade's status over a connection relayed by csboard's notary service. The notary and csboard receive Steam's answer about that trade (trade id, status, the items given and received, the other party's Steam id) and the request without your Steam access token: the token is cryptographically withheld and never leaves the browser in readable form. This happens only for sales csboard already holds an order for, and not at all unless csboard requests it for your account.
 
 ## No remote executable code
 
-All JavaScript and cryptographic code is bundled with the Manifest V3 artifact. The extension does not execute remotely hosted JavaScript/WASM, `eval`, `new Function` or remote dynamic imports. Network responses are treated as validated data.
+All JavaScript, WebAssembly and cryptographic code is bundled with the Manifest V3 artifact; the one WebAssembly module (the TLSNotary prover, `vendor/tlsn-wasm/`) ships inside the package, which is what `'wasm-unsafe-eval'` in the content security policy permits. The extension does not execute remotely hosted JavaScript/WASM, `eval`, `new Function` or remote dynamic imports. Network responses are treated as validated data.
 
 ## Changes and contact
 

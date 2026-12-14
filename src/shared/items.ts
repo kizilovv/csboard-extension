@@ -247,11 +247,19 @@ export const resizeTradeProtectionIcon = (itemElement: HTMLElement | null): void
 // BUFF link helper (direct goods link, not search)
 // ============================================================
 import buffIds from './buffIds.json';
+// Doppler / Gamma Doppler phase → Buff tag id, per goods. From
+// ModestSerhat/cs2-marketplace-ids (the source of buffIds), cut 2026-11-03:
+// 119 families. Buff's goods page filters by `#tag_ids=`, the form BetterFloat
+// and CS2Cap link with, so the link lands on the copy's own phase instead of
+// the whole family (every phase shares one market name).
+import buffPhaseTags from './buffPhaseTags.json';
 
-export const getBuffLink = (marketHashName: string, _dopplerPhase?: string): string => {
-  // cs2trader pattern: direct goods link via buffIds, no phase filter
-  // BUFF shows all phases on one page, user filters manually
+export const getBuffLink = (marketHashName: string, dopplerPhase?: string | null): string => {
   const buffId = (buffIds as Record<string, number>)[marketHashName];
+  const phaseTag = dopplerPhase
+    ? (buffPhaseTags as Record<string, Record<string, number>>)[marketHashName]?.[dopplerPhase]
+    : undefined;
+  if (buffId && phaseTag) return `https://buff.163.com/goods/${buffId}?from=market#tag_ids=${phaseTag}`;
   if (buffId) return `https://buff.163.com/goods/${buffId}`;
   return `https://buff.163.com/market/csgo#tab=selling&page_num=1&search=${encodeURIComponent(marketHashName)}`;
 };

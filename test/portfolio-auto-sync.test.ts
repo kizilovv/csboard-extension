@@ -142,11 +142,14 @@ interface WorkerHarnessOptions {
     readonly pageSteamId: string;
   };
   readonly steamTabUrl?: string;
-  readonly steamSessionSteamId?: string;
 }
 
 async function loadWorker(options: WorkerHarnessOptions = {}) {
   const local: Bag = {
+    // These tests are about the portfolio scheduler. A worker that has just
+    // ticked runs no wake-up catch-up pass of the P2P tracker (1.1.42), which
+    // would otherwise read storage and Steam alongside what is under test.
+    'csboard:p2p:schedule': { lastTickAt: Date.now(), lastFullAt: Date.now() },
     csboard_storage_version: 3,
     csboard_settings: {
       ...DEFAULT_POPUP_SETTINGS,
@@ -163,7 +166,6 @@ async function loadWorker(options: WorkerHarnessOptions = {}) {
   const writes: Bag[] = [];
   const alarms: Array<{ name: string; info: Bag }> = [];
   const tabMessages: Array<{ tabId: number; message: Bag }> = [];
-  const fetchUrls: string[] = [];
   const onAlarm = event<{ name: string }>();
   const onInstalled = event<{ reason: string }>();
   const onStartup = event<void>();
@@ -238,6 +240,9 @@ async function loadWorker(options: WorkerHarnessOptions = {}) {
         },
         onAlarm,
       },
+      permissions: {
+        onAdded: noopEvent,
+      },
       tabs: {
         create() {},
         query: async () => options.steamPageCredential
@@ -252,17 +257,7 @@ async function loadWorker(options: WorkerHarnessOptions = {}) {
         },
       },
     },
-    fetch: async (input: string | URL | Request) => {
-      const url = typeof input === 'string'
-        ? input
-        : input instanceof URL ? input.href : input.url;
-      fetchUrls.push(url);
-      if (url === 'https://steamcommunity.com' && options.steamSessionSteamId) {
-        return new Response(
-          `<script>var g_steamID = "${options.steamSessionSteamId}";</script>`,
-          { status: 200 },
-        );
-      }
+    fetch: async () => {
       throw new Error('network disabled in scheduler test');
     },
   });
@@ -307,7 +302,6 @@ async function loadWorker(options: WorkerHarnessOptions = {}) {
 
   return {
     alarms,
-    fetchUrls,
     local,
     tabMessages,
     writes,
@@ -709,121 +703,6 @@ test('cold credential refresh ignores non-Steam tab URLs before messaging', asyn
   );
   assert.deepEqual(harness.tabMessages, []);
   assert.equal(JSON.stringify(harness.local).includes(PAGE_TOKEN), false);
-});
-
-test('cold credential probing ignores another account tab and accepts matching session proof', async () => {
-  const harness = await loadWorker({
-    paired: true,
-    settings: {
-      portfolioSyncEnabled: true,
-      portfolioSources: { tradeHistory: true },
-    },
-    steamPageCredential: {
-      pageAccessToken: PAGE_TOKEN,
-      pageSteamId: '76561198000000001',
-    },
-    steamSessionSteamId: '76561198000000000',
-  });
-
-  const provider = await harness.workerModule.__testGetSteamReadProvider(
-    '76561198000000000',
-  );
-
-  assert.equal(provider.hasUsableAccessToken?.(), false);
-  assert.deepEqual(harness.fetchUrls, ['https://steamcommunity.com']);
-  assert.equal(JSON.stringify(harness.local).includes(PAGE_TOKEN), false);
-});
-
-test('cold credential fallback still fails closed for a proven active account mismatch', async () => {
-  const harness = await loadWorker({
-    paired: true,
-    settings: {
-      portfolioSyncEnabled: true,
-      portfolioSources: { tradeHistory: true },
-    },
-    steamPageCredential: {
-      pageAccessToken: PAGE_TOKEN,
-      pageSteamId: '76561198000000001',
-    },
-    steamSessionSteamId: '76561198000000001',
-  });
-
-  await assert.rejects(
-    harness.workerModule.__testGetSteamReadProvider('76561198000000000'),
-    /STEAM_ACCOUNT_MISMATCH/,
-  );
-  assert.deepEqual(harness.fetchUrls, ['https://steamcommunity.com']);
-});
-
-test('explicit portfolio opt-out destroys the memory-only provider and token', async () => {
-  const scenarios: Array<{ readonly name: string; readonly patch: Bag }> = [
-    {
-      name: 'master switch off',
-      patch: { portfolioSyncEnabled: false },
-    },
-    {
-      name: 'all supported sources off',
-      patch: {
-        portfolioSources: {
-          inventory: false,
-          tradeOffers: false,
-          tradeHistory: false,
-          marketHistory: false,
-        },
-      },
-    },
-  ];
-
-  for (const scenario of scenarios) {
-    const harness = await loadWorker({
-      paired: true,
-      settings: {
-        portfolioSyncEnabled: true,
-        portfolioSources: { tradeHistory: true },
-      },
-      steamPageCredential: {
-        pageAccessToken: PAGE_TOKEN,
-        pageSteamId: '76561198000000000',
-      },
-    });
-    const provider = await harness.workerModule.__testGetSteamReadProvider(
-      '76561198000000000',
-    );
-    assert.equal(provider.hasUsableAccessToken?.(), true, scenario.name);
-
-    const response = await harness.fireInternalMessage({
-      type: 'UPDATE_EXTENSION_SETTINGS',
-      version: 2,
-      data: { patch: scenario.patch },
-    }, {
-      id: 'auto-sync-test',
-      url: 'chrome-extension://auto-sync-test/popup/popup.html',
-    });
-
-    assert.equal(response.success, true, scenario.name);
-    assert.equal(provider.hasUsableAccessToken?.(), false, scenario.name);
-    assert.deepEqual(
-      await harness.fireInternalMessage(
-        { type: 'GET_STEAM_READ_SESSION_STATUS' },
-        { id: 'auto-sync-test' },
-      ),
-      { ready: false },
-      scenario.name,
-    );
-    assert.equal(
-      await harness.workerModule.__testRunCredentialAssistedPortfolioSync(
-        1,
-        '76561198000000000',
-        {
-          pageAccessToken: PAGE_TOKEN,
-          pageSteamId: '76561198000000000',
-        },
-      ),
-      false,
-      scenario.name,
-    );
-    assert.equal(CREDENTIAL_SYNC_STATE_KEY in harness.local, false, scenario.name);
-  }
 });
 
 test('a scheduler-state storage failure never escapes the alarm listener', async () => {

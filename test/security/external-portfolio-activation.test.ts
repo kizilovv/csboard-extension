@@ -5,11 +5,24 @@ import {
   dispatchExternalMessage,
   registerExternalStatusRouter,
   type ExternalPairAndEnableHandlers,
+  type ExternalSyncHandlers,
 } from '../../src/background/external-router.ts';
 
 const STATUS_ORIGINS = new Set(['https://csboard.com', 'https://csboard.trade']);
 const PAIRING_ORIGINS = new Set(['https://csfolder.com']);
+const SYNC_ORIGINS = new Set(['https://csboard.com', 'https://csboard.trade']);
 const VALID_CODE = 'CSF-2345-6789-ABCD-EFGH';
+
+/** CSFolder must not gain the CSBOARD sync commands, and a sync handler must
+ *  never be reached by a pairing message. Any call here is a routing bug. */
+const forbiddenSyncHandlers: ExternalSyncHandlers = {
+  async requestManualSync() {
+    throw new Error('CSFolder activation must not reach the manual-sync handler');
+  },
+  async readSyncStatus() {
+    throw new Error('CSFolder activation must not reach the sync-status handler');
+  },
+};
 
 interface Calls {
   pair: string[];
@@ -49,8 +62,10 @@ function harness(
     dispatchExternalMessage(message, origin, {
       statusAllowedOrigins: STATUS_ORIGINS,
       pairingAllowedOrigins: PAIRING_ORIGINS,
+      syncAllowedOrigins: SYNC_ORIGINS,
       extensionVersion: '1.1.2',
       handlers,
+      syncHandlers: forbiddenSyncHandlers,
     });
   return { calls, dispatch };
 }
@@ -99,6 +114,10 @@ test('CSFolder activation is origin-pinned and CSBOARD status remains read-only'
       installed: true,
       extensionVersion: '1.1.2',
       capabilityVersion: 1,
+      // No reader wired: the one additive field says "never checked".
+      steamSession: 'unknown',
+      // No reader wired either: "could not tell", which offers no button.
+      steamAccess: null,
     },
   });
 
@@ -110,6 +129,73 @@ test('CSFolder activation is origin-pinned and CSBOARD status remains read-only'
   });
   assert.equal(csfolderStatus.ok, false);
   if (!csfolderStatus.ok) assert.equal(csfolderStatus.error.code, 'UNAUTHORIZED_ORIGIN');
+});
+
+/*
+  The status probe's one Steam word (1.1.26).
+
+  csboard can now tell "log into Steam in this browser" from "selling
+  unavailable" by asking. It gets the stored verdict and nothing else: a
+  reader that throws or answers off-vocabulary is `unknown`, and a probe that
+  will be refused never reaches the reader at all.
+*/
+test('status carries the stored Steam-login word and reads it only for a valid probe', async () => {
+  const neverCalled: ExternalPairAndEnableHandlers = {
+    async isPaired() { throw new Error('status must not reach pairing'); },
+    async pair() { throw new Error('status must not reach pairing'); },
+    async enablePortfolioSync() { throw new Error('status must not reach pairing'); },
+    async syncNow() { throw new Error('status must not reach pairing'); },
+    async disablePortfolioSync() { throw new Error('status must not reach pairing'); },
+  };
+  let reads = 0;
+  const probe = (
+    readSteamSession: () => Promise<'ok' | 'missing' | 'unknown'>,
+    payload: Record<string, unknown> = {},
+  ) => dispatchExternalMessage({
+    version: 1,
+    type: 'GET_EXTENSION_STATUS',
+    requestId: 'status_steam_01',
+    payload,
+  }, 'https://csboard.com', {
+    statusAllowedOrigins: STATUS_ORIGINS,
+    pairingAllowedOrigins: PAIRING_ORIGINS,
+    syncAllowedOrigins: SYNC_ORIGINS,
+    extensionVersion: '1.1.26',
+    readSteamSession: async () => { reads += 1; return readSteamSession(); },
+    handlers: neverCalled,
+    syncHandlers: forbiddenSyncHandlers,
+  });
+
+  const missing = await probe(async () => 'missing');
+  assert.deepEqual(missing, {
+    version: 1,
+    requestId: 'status_steam_01',
+    ok: true,
+    data: {
+      installed: true,
+      extensionVersion: '1.1.26',
+      capabilityVersion: 1,
+      steamSession: 'missing',
+      steamAccess: null,
+    },
+  });
+
+  const ok = await probe(async () => 'ok');
+  assert.equal(ok.ok && 'steamSession' in ok.data ? ok.data.steamSession : null, 'ok');
+
+  const broken = await probe(async () => { throw new Error('storage detail'); });
+  assert.equal(broken.ok && 'steamSession' in broken.data ? broken.data.steamSession : null, 'unknown');
+
+  const offVocabulary = await probe(async () => 'steamid-76561198000000000' as 'ok');
+  assert.equal(
+    offVocabulary.ok && 'steamSession' in offVocabulary.data ? offVocabulary.data.steamSession : null,
+    'unknown',
+  );
+
+  const readsBeforeRefusal = reads;
+  const refused = await probe(async () => 'ok', { accessToken: 'requested' });
+  assert.equal(refused.ok, false);
+  assert.equal(reads, readsBeforeRefusal, 'a refused probe must not read the stored state');
 });
 
 test('activation rejects unknown fields, malformed codes and oversized requests before handlers', async () => {
@@ -283,7 +369,9 @@ test('fresh pairing and paired reactivation share one in-flight guard', async ()
   const unregister = registerExternalStatusRouter({
     statusAllowedOrigins: ['https://csboard.com', 'https://csboard.trade'],
     pairingAllowedOrigins: ['https://csfolder.com'],
+    syncAllowedOrigins: ['https://csboard.com', 'https://csboard.trade'],
     extensionVersion: '1.1.2',
+    syncHandlers: forbiddenSyncHandlers,
     handlers: {
       async isPaired() { return true; },
       async pair() { await blockedPair; },

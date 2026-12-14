@@ -6,13 +6,31 @@
 // be forwarded by onMessageExternal.
 
 import { SITE_BASE } from '../shared/config';
+import {
+  applyTranslations,
+  initI18n,
+  isMessageKey,
+  normalizeLocalePreference,
+  resolveLocale,
+  activateLocale,
+  loadLocalePreference,
+  saveLocalePreference,
+  t,
+  type LocalePreference,
+} from '../shared/i18n';
 import { sendTypedMessage } from '../shared/message-bus';
+import {
+  STEAM_LOGIN_REFRESH_ORIGINS,
+  STEAM_SESSION_STATE_KEY,
+  UNKNOWN_STEAM_SESSION,
+  normalizeSteamSessionSnapshot,
+  readSteamSessionState,
+  type SteamSessionSnapshot,
+} from '../shared/steam-session-state';
 import { normalizeAvatarUrl, type UserProfile } from '../shared/types';
 import {
   DEFAULT_POPUP_SETTINGS,
   DEFAULT_PORTFOLIO_STATUS,
-  P2P_LISTING_TERMS_VERSION,
-  POPUP_P2P_PROTOCOL_VERSION,
   POPUP_PORTFOLIO_PROTOCOL_VERSION,
   POPUP_SETTINGS_SCHEMA_VERSION,
   isSupportedCurrency,
@@ -21,9 +39,6 @@ import {
   type PopupInternalRequest,
   type PopupResponseFor,
   type PopupSettingsV2,
-  type P2PEligibleAsset,
-  type P2PEligibilityReason,
-  type P2PListingReview,
   type PortfolioSource,
   type PortfolioSourceRunState,
   type PortfolioSourceStatus,
@@ -31,11 +46,6 @@ import {
   type PricePreferenceSyncState,
   type PricePreferenceSyncStatus,
 } from './contracts';
-import {
-  buildP2PAssetOption,
-  p2pAssetOptionsMatch,
-} from './p2p-view-model';
-import { pairingFailureNotice } from './pairing-error-notice';
 
 type NoticeKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -70,22 +80,25 @@ const PORTFOLIO_RUN_STATES = new Set<PortfolioSourceRunState>([
   'disabled',
 ]);
 
+type AuthState =
+  | { kind: 'checking' }
+  | { kind: 'signed-in'; user: UserProfile }
+  | { kind: 'signed-out' }
+  | { kind: 'offline' };
+
+let authState: AuthState = { kind: 'checking' };
+let localePreference: LocalePreference = 'auto';
 let settings: PopupSettingsV2 = DEFAULT_POPUP_SETTINGS;
 let preferenceSync: PricePreferenceSyncStatus = {
   state: 'idle',
   lastSyncedAt: null,
 };
 let portfolioStatus: PortfolioSyncStatus = DEFAULT_PORTFOLIO_STATUS;
+let steamSession: SteamSessionSnapshot = UNKNOWN_STEAM_SESSION;
 let settingsContractAvailable = false;
 let portfolioContractAvailable = false;
 let settingsBusy = false;
 let portfolioBusy = false;
-let p2pAssets: readonly P2PEligibleAsset[] = [];
-let p2pAvailable = false;
-let p2pBusy = false;
-let p2pReview: P2PListingReview | null = null;
-let selectedP2PAssetId: string | null = null;
-let p2pSummaryText = 'Checking current P2P eligibility…';
 let noticeTimer: number | null = null;
 
 function element<T extends Element>(selector: string): T {
@@ -166,9 +179,24 @@ function normalizeSettings(value: unknown, fallback: PopupSettingsV2): PopupSett
     priceSource: isSupportedPriceSource(value.priceSource)
       ? value.priceSource
       : fallback.priceSource,
+    enhancementsEnabled: typeof value.enhancementsEnabled === 'boolean'
+      ? value.enhancementsEnabled
+      : fallback.enhancementsEnabled,
+    salesNotifications: typeof value.salesNotifications === 'boolean'
+      ? value.salesNotifications
+      : fallback.salesNotifications,
+    chatSteamOffers: typeof value.chatSteamOffers === 'boolean'
+      ? value.chatSteamOffers
+      : fallback.chatSteamOffers,
+    autoAcceptGifts: typeof value.autoAcceptGifts === 'boolean'
+      ? value.autoAcceptGifts
+      : fallback.autoAcceptGifts,
     followCsboardSettings: typeof value.followCsboardSettings === 'boolean'
       ? value.followCsboardSettings
       : fallback.followCsboardSettings,
+    showOnSteam: typeof value.showOnSteam === 'boolean'
+      ? value.showOnSteam
+      : fallback.showOnSteam,
     showCsboardPricesOnCsfloat: typeof value.showCsboardPricesOnCsfloat === 'boolean'
       ? value.showCsboardPricesOnCsfloat
       : fallback.showCsboardPricesOnCsfloat,
@@ -276,80 +304,6 @@ function normalizePortfolioStatus(
   };
 }
 
-function normalizeP2PAsset(value: unknown): P2PEligibleAsset | null {
-  if (!isRecord(value) ||
-      typeof value.operationalAssetId !== 'string' ||
-      !/^[A-Za-z0-9:._-]{1,256}$/.test(value.operationalAssetId) ||
-      typeof value.assetRevision !== 'string' ||
-      !/^[A-Za-z0-9:_-]{16,128}$/.test(value.assetRevision) ||
-      typeof value.marketHashName !== 'string' ||
-      value.marketHashName.length < 1 || value.marketHashName.length > 256 ||
-      (value.contextId !== '2' && value.contextId !== '16') ||
-      typeof value.eligibility !== 'boolean' ||
-      !Array.isArray(value.reasons) ||
-      value.reasons.length > 32 ||
-      value.reasons.some((reason) => !isRecord(reason) ||
-        typeof reason.code !== 'string' || !/^[A-Za-z0-9:_-]{1,96}$/.test(reason.code) ||
-        typeof reason.message !== 'string' ||
-        !/^[^\u0000-\u001f\u007f]{1,240}$/.test(reason.message)) ||
-      value.currency !== 'USD' ||
-      !(value.snapshotCompletedAt === null ||
-        (typeof value.snapshotCompletedAt === 'string' &&
-          Number.isFinite(Date.parse(value.snapshotCompletedAt))))) {
-    return null;
-  }
-  const listingId = value.listingId === null
-    ? null
-    : typeof value.listingId === 'string' && /^[A-Za-z0-9:_-]{1,128}$/.test(value.listingId)
-      ? value.listingId
-      : undefined;
-  const listingState = value.listingState === null
-    ? null
-    : typeof value.listingState === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(value.listingState)
-      ? value.listingState
-      : undefined;
-  if (listingId === undefined || listingState === undefined ||
-      ((listingId === null) !== (listingState === null)) ||
-      (value.eligibility && (value.snapshotCompletedAt === null || value.reasons.length > 0)) ||
-      (!value.eligibility && value.reasons.length === 0)) {
-    return null;
-  }
-  return {
-    operationalAssetId: value.operationalAssetId,
-    assetRevision: value.assetRevision,
-    marketHashName: value.marketHashName,
-    contextId: value.contextId,
-    eligibility: value.eligibility,
-    reasons: value.reasons.map((reason) => ({
-      code: (reason as Record<string, unknown>).code as string,
-      message: (reason as Record<string, unknown>).message as string,
-    })),
-    listingId,
-    listingState,
-    currency: 'USD',
-    snapshotCompletedAt: value.snapshotCompletedAt,
-  };
-}
-
-function normalizeP2PReview(value: unknown): P2PListingReview | null {
-  if (!isRecord(value) ||
-      typeof value.reviewId !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(value.reviewId) ||
-      (value.action !== 'create' && value.action !== 'unpublish') ||
-      typeof value.operationalAssetId !== 'string' ||
-      typeof value.assetRevision !== 'string' ||
-      typeof value.marketHashName !== 'string' ||
-      value.marketHashName.length < 1 || value.marketHashName.length > 256 ||
-      !(value.listingId === null || typeof value.listingId === 'string') ||
-      typeof value.priceMinor !== 'number' || !Number.isSafeInteger(value.priceMinor) ||
-      value.priceMinor < 10 || value.priceMinor > 10_000_000 ||
-      value.currency !== 'USD' || value.termsVersion !== P2P_LISTING_TERMS_VERSION ||
-      typeof value.expiresAt !== 'number' || !Number.isSafeInteger(value.expiresAt) ||
-      value.expiresAt <= Date.now() || value.expiresAt > Date.now() + 2 * 60_000 + 5_000) {
-    return null;
-  }
-  return value as unknown as P2PListingReview;
-}
-
 function clearNotice(): void {
   if (noticeTimer !== null) {
     window.clearTimeout(noticeTimer);
@@ -375,31 +329,28 @@ function showNotice(message: string, kind: NoticeKind = 'info'): void {
   }
 }
 
+/*
+  Codes arrive from the background already sanitized, and are shown, not parsed.
+
+  A code with a translation gets the sentence; anything else is de-cased into
+  something readable rather than dropped, because an untranslated cause still
+  tells a user more than silence does.
+*/
 function humanizeCode(code: string): string {
   const safeCode = code.replace(/[^A-Za-z0-9_-]/g, '').toUpperCase();
-  const exactCopy: Readonly<Record<string, string>> = {
-    STEAM_SESSION_REQUIRED: 'sign in to Steam or open a signed-in Steam tab',
-    STEAM_ACCOUNT_MISMATCH: 'active Steam account does not match the paired account',
-    STEAM_RATE_LIMITED: 'Steam rate limit reached; retry later',
-    STEAM_UNAVAILABLE: 'Steam is temporarily unavailable',
-    STEAM_RESPONSE_INVALID: 'Steam returned an unsupported response',
-    STEAM_READ_FAILED: 'Steam read failed',
-    TRADE_HISTORY_TRUNCATED: 'trade history partially synced; newest records only',
-  };
-  return exactCopy[safeCode] ?? safeCode
-    .replace(/[^A-Za-z0-9_-]/g, '')
-    .replace(/[_-]+/g, ' ')
-    .toLowerCase();
+  const key = `code.${safeCode}`;
+  if (isMessageKey(key)) return t(key);
+  return safeCode.replace(/[_-]+/g, ' ').toLowerCase();
 }
 
 function timeAgo(timestamp: number | null): string {
-  if (!timestamp) return 'Never';
+  if (!timestamp) return t('time.never');
   const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1_000));
-  if (seconds < 15) return 'Just now';
-  if (seconds < 60) return `${seconds}s ago`;
-  if (seconds < 3_600) return `${Math.floor(seconds / 60)}m ago`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h ago`;
-  return `${Math.floor(seconds / 86_400)}d ago`;
+  if (seconds < 15) return t('time.now');
+  if (seconds < 60) return t('time.seconds', { n: seconds });
+  if (seconds < 3_600) return t('time.minutes', { n: Math.floor(seconds / 60) });
+  if (seconds < 86_400) return t('time.hours', { n: Math.floor(seconds / 3_600) });
+  return t('time.days', { n: Math.floor(seconds / 86_400) });
 }
 
 function setConnection(state: 'online' | 'signed-out' | 'offline', label: string): void {
@@ -451,21 +402,54 @@ export function renderUserAvatar(user: Pick<UserProfile, 'name' | 'avatar'>): vo
   avatar.src = safeUrl;
 }
 
+/*
+  The account row is one line: avatar, name, badge, button.
+
+  The paragraph that used to sit under it restated the connection pill in a
+  sentence ("Connected. CSBOARD preferences can be followed automatically."),
+  and the two never disagreed. The pill says the state; the name says whose.
+*/
 function renderAuthenticatedUser(user: UserProfile): void {
-  setHidden('#auth-user', false);
-  renderUserAvatar(user);
-  setText('#user-name', user.name);
-  setHidden('#user-badge', !user.isPremium);
-  setText('#auth-detail', 'Connected. CSBOARD preferences can be followed automatically.');
-  setConnection('online', 'Connected');
+  authState = { kind: 'signed-in', user };
+  renderAuth();
+}
+
+function renderAuth(): void {
+  const loginButton = element<HTMLAnchorElement>('#login-btn');
+  const avatarFallback = element<HTMLElement>('#user-avatar-fallback');
+
+  if (authState.kind === 'signed-in') {
+    renderUserAvatar(authState.user);
+    setText('#user-name', authState.user.name);
+    setHidden('#user-badge', !authState.user.isPremium);
+    loginButton.textContent = t('account.open');
+    setConnection('online', t('status.connected'));
+    return;
+  }
+
+  setHidden('#user-avatar', true);
+  setHidden('#user-avatar-fallback', false);
+  avatarFallback.textContent = '?';
+  setHidden('#user-badge', true);
+  loginButton.textContent = authState.kind === 'signed-out'
+    ? t('account.signIn')
+    : t('account.open');
+
+  if (authState.kind === 'offline') {
+    setText('#user-name', t('account.offline'));
+    setConnection('offline', t('status.offline'));
+    return;
+  }
+
+  setText('#user-name', t('account.signedOut'));
+  setConnection('signed-out', t('status.signedOut'));
 }
 
 async function checkAuth(): Promise<void> {
   const result = await sendTypedMessage({ type: 'GET_AUTH_STATUS' });
   if (!result.ok) {
-    setHidden('#auth-user', true);
-    setText('#auth-detail', 'CSBOARD is unreachable. Your last valid local settings are unchanged.');
-    setConnection('offline', 'Offline');
+    authState = { kind: 'offline' };
+    renderAuth();
     return;
   }
 
@@ -474,55 +458,125 @@ async function checkAuth(): Promise<void> {
     return;
   }
 
-  setHidden('#auth-user', true);
-  setText('#auth-detail', 'Signed out. Local price and overlay settings remain available.');
-  setConnection('signed-out', 'Signed out');
+  authState = { kind: 'signed-out' };
+  renderAuth();
+}
+
+/*
+  The Steam-login warning. Shown only on a real "missing": `unknown` means no
+  check has run yet, and a warning on an install that has not looked is a
+  false alarm.
+*/
+function renderSteamSession(): void {
+  setHidden('#steam-session-alert', steamSession.state !== 'missing');
+}
+
+async function loadSteamSession(): Promise<void> {
+  steamSession = await readSteamSessionState();
+  renderSteamSession();
+  if (steamSession.state !== 'missing') return;
+
+  // The stored verdict can be an hour old and the seller may have just signed
+  // in, so a warning is re-checked before it is trusted. Shown meanwhile: the
+  // last thing we know is a better answer than a blank panel.
+  const result = await sendTypedMessage({ type: 'CHECK_STEAM_SESSION', version: 1 }, 15_000);
+  if (result.ok) {
+    steamSession = normalizeSteamSessionSnapshot(result.value);
+    renderSteamSession();
+  }
+}
+
+/** A pass or a Steam page load can settle the question while the popup is open. */
+function watchSteamSession(): void {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local' || !(STEAM_SESSION_STATE_KEY in changes)) return;
+    steamSession = normalizeSteamSessionSnapshot(changes[STEAM_SESSION_STATE_KEY]?.newValue);
+    renderSteamSession();
+  });
+}
+
+/*
+  CSFloat's "enable" button: one click grants *.steampowered.com, and from then
+  on the worker renews an expired Steam login by itself. The worker re-checks
+  the login on the grant itself (permissions.onAdded), so nothing here depends
+  on the popup surviving Chrome's prompt.
+*/
+async function loadSteamRefreshAccess(): Promise<void> {
+  const granted = await chrome.permissions
+    .contains({ origins: STEAM_LOGIN_REFRESH_ORIGINS })
+    .catch(() => false);
+  setHidden('#steam-refresh-card', granted);
+}
+
+async function requestSteamRefreshAccess(): Promise<void> {
+  // First statement on purpose: Chrome only shows the prompt inside the click.
+  const granted = await chrome.permissions
+    .request({ origins: STEAM_LOGIN_REFRESH_ORIGINS })
+    .catch(() => false);
+  setHidden('#steam-refresh-card', granted);
 }
 
 function preferenceSyncDescription(): string {
-  if (!settingsContractAvailable) return 'Settings controller unavailable in this build.';
-  if (!settings.followCsboardSettings) return 'Off — local currency and source will not be overwritten.';
-
-  const lastSync = preferenceSync.lastSyncedAt
-    ? ` Last synced ${timeAgo(preferenceSync.lastSyncedAt)}.`
-    : '';
+  if (!settingsContractAvailable) return t('sync.unavailable');
+  if (!settings.followCsboardSettings) return t('sync.off');
 
   switch (preferenceSync.state) {
     case 'syncing':
-      return 'Syncing from CSBOARD…';
-    case 'success':
-      return `Following CSBOARD.${lastSync}`;
+      return t('sync.syncing');
     case 'warning':
-      return `Following CSBOARD with warning${preferenceSync.warningCode ? `: ${humanizeCode(preferenceSync.warningCode)}` : '.'}${lastSync}`;
+      return t('sync.warning', {
+        code: preferenceSync.warningCode ? humanizeCode(preferenceSync.warningCode) : '—',
+      });
     case 'error':
-      return `Sync failed; last valid values were kept.${lastSync}`;
+      return t('sync.error');
     case 'signed_out':
-      return 'Sign in to CSBOARD to import preferences. Last valid values are kept.';
+      return t('sync.signedOut');
+    case 'success':
     case 'idle':
-      return `Following CSBOARD.${lastSync}`;
+      return preferenceSync.lastSyncedAt
+        ? t('sync.followingAgo', { ago: timeAgo(preferenceSync.lastSyncedAt) })
+        : t('sync.following');
   }
 }
+
+const SITE_TOGGLES = [
+  { selector: '#steam-overlay-toggle', key: 'showOnSteam' },
+  { selector: '#csfloat-overlay-toggle', key: 'showCsboardPricesOnCsfloat' },
+  { selector: '#betterbuff-toggle', key: 'showBetterBuffOnBuff' },
+] as const satisfies ReadonlyArray<{
+  selector: string;
+  key: 'showOnSteam' | 'showCsboardPricesOnCsfloat' | 'showBetterBuffOnBuff';
+}>;
 
 function renderSettings(): void {
   const currency = element<HTMLSelectElement>('#currency-select');
   const priceSource = element<HTMLSelectElement>('#price-source-select');
+  const salesNotifications = element<HTMLInputElement>('#sales-notifications-toggle');
+  const chatOffers = element<HTMLInputElement>('#chat-offers-toggle');
+  const giftAccept = element<HTMLInputElement>('#gift-accept-toggle');
   const follow = element<HTMLInputElement>('#sync-preferences-toggle');
-  const showCsfloat = element<HTMLInputElement>('#csfloat-overlay-toggle');
-  const showBetterBuff = element<HTMLInputElement>('#betterbuff-toggle');
   const syncButton = element<HTMLButtonElement>('#sync-preferences-btn');
+  const unavailableOrBusy = !settingsContractAvailable || settingsBusy;
 
   currency.value = settings.currency;
   priceSource.value = settings.priceSource;
+  salesNotifications.checked = settings.salesNotifications;
+  chatOffers.checked = settings.chatSteamOffers;
+  giftAccept.checked = settings.autoAcceptGifts;
   follow.checked = settings.followCsboardSettings;
-  showCsfloat.checked = settings.showCsboardPricesOnCsfloat;
-  showBetterBuff.checked = settings.showBetterBuffOnBuff;
 
-  const unavailableOrBusy = !settingsContractAvailable || settingsBusy;
+  for (const { selector, key } of SITE_TOGGLES) {
+    const toggle = element<HTMLInputElement>(selector);
+    toggle.checked = settings[key];
+    toggle.disabled = unavailableOrBusy;
+  }
+
   currency.disabled = unavailableOrBusy || settings.followCsboardSettings;
   priceSource.disabled = unavailableOrBusy || settings.followCsboardSettings;
+  salesNotifications.disabled = unavailableOrBusy;
+  chatOffers.disabled = unavailableOrBusy;
+  giftAccept.disabled = unavailableOrBusy;
   follow.disabled = unavailableOrBusy;
-  showCsfloat.disabled = unavailableOrBusy;
-  showBetterBuff.disabled = unavailableOrBusy;
   syncButton.disabled = unavailableOrBusy || !settings.followCsboardSettings;
   setText('#preference-sync-status', preferenceSyncDescription());
 }
@@ -587,7 +641,7 @@ async function updateSettings(
     return true;
   } catch {
     settings = previous;
-    showNotice('Could not save this setting. Your previous value was restored.', 'error');
+    showNotice(t('notice.saveFailed'), 'error');
     return false;
   } finally {
     settingsBusy = false;
@@ -602,45 +656,49 @@ async function syncPreferencesNow(): Promise<void> {
   renderSettings();
   const saved = await updateSettings({}, {
     syncFromCsboardNow: true,
-    successMessage: 'CSBOARD price preferences synced.',
+    successMessage: t('notice.prefsSynced'),
   });
   if (!saved) preferenceSync = { ...previousSync, state: 'error' };
   renderSettings();
 }
 
 function sourceStatusText(source: PortfolioSource): string {
-  if (source === 'marketHistory') return 'Not available in 1.1';
-  if (!settings.portfolioSources[source]) return 'Off';
+  if (source === 'marketHistory') return t('portfolio.src.unavailable');
+  if (!settings.portfolioSources[source]) return t('portfolio.src.off');
   const status = portfolioStatus.sources[source];
-  const count = status.records !== undefined ? ` · ${status.records.toLocaleString()} records` : '';
+  const count = status.records !== undefined ? ` · ${status.records.toLocaleString()}` : '';
 
   switch (status.state) {
-    case 'queued': return `Queued${count}`;
-    case 'running': return `Syncing${count}`;
-    case 'success': return `Synced${count}${status.warningCode
+    case 'queued': return `${t('portfolio.src.queued')}${count}`;
+    case 'running': return `${t('portfolio.src.running')}${count}`;
+    case 'success': return `${t('portfolio.src.synced')}${count}${status.warningCode
       ? ` · ${humanizeCode(status.warningCode)}`
       : ''}`;
-    case 'error': return `Error${status.errorCode ? ` · ${humanizeCode(status.errorCode)}` : ''}`;
-    case 'disabled': return 'Enabled for manual and hourly sync';
-    case 'idle': return `Ready${count}`;
+    case 'error': return `${t('portfolio.src.error')}${status.errorCode ? ` · ${humanizeCode(status.errorCode)}` : ''}`;
+    // The source is switched on but the scheduler has not reached it yet: it
+    // will go with the next manual or hourly run.
+    case 'disabled': return t('portfolio.src.on');
+    case 'idle': return `${t('portfolio.src.ready')}${count}`;
   }
 }
 
 function portfolioSummary(): string {
-  if (!portfolioContractAvailable) return 'Portfolio sync is unavailable in this build. No data is uploaded.';
+  if (!portfolioContractAvailable) return t('portfolio.state.unavailable');
   switch (portfolioStatus.connectionState) {
     case 'unpaired':
-      return 'Pair with a one-time code from CSFolder. Installing the extension never enables uploads.';
+      return t('portfolio.state.unpaired');
     case 'paired':
-      if (!settings.portfolioSyncEnabled) return 'Paired. Portfolio uploads remain off until you enable them.';
-      if (portfolioStatus.paused) return 'Sync is paused by the connector. Review the status and retry manually.';
-      return 'Paired. Enabled sources sync automatically about once per hour; Sync now runs them immediately.';
+      if (!settings.portfolioSyncEnabled) return t('portfolio.state.pairedOff');
+      if (portfolioStatus.paused) return t('portfolio.state.paused');
+      return t('portfolio.state.pairedOn');
     case 'revoked':
-      return 'This device was revoked. Unpair it locally, then create a new one-time code.';
+      return t('portfolio.state.revoked');
     case 'mismatch':
-      return 'The active Steam account does not match the paired account. Sync is blocked.';
+      return t('portfolio.state.mismatch');
     case 'error':
-      return `Portfolio connection error${portfolioStatus.errorCode ? `: ${humanizeCode(portfolioStatus.errorCode)}` : '.'}`;
+      return t('portfolio.state.error', {
+        code: portfolioStatus.errorCode ? humanizeCode(portfolioStatus.errorCode) : '—',
+      });
   }
 }
 
@@ -650,40 +708,39 @@ function renderPortfolio(): void {
   const hasPairing = portfolioStatus.connectionState !== 'unpaired';
   const sourceFieldset = element<HTMLFieldSetElement>('#portfolio-sources');
   const portfolioToggle = element<HTMLInputElement>('#portfolio-sync-toggle');
-  const pairingCode = element<HTMLInputElement>('#pairing-code-input');
-  const pairButton = element<HTMLButtonElement>('#pair-device-btn');
   const syncButton = element<HTMLButtonElement>('#sync-portfolio-btn');
   const unpairButton = element<HTMLButtonElement>('#unpair-device-btn');
 
   badge.classList.remove('neutral', 'good', 'warn', 'bad');
   if (!portfolioContractAvailable) {
-    badge.textContent = 'Unavailable';
+    badge.textContent = t('portfolio.badge.unavailable');
     badge.classList.add('neutral');
   } else {
     const badgeConfig = {
-      unpaired: ['Unpaired', 'neutral'],
-      paired: [settings.portfolioSyncEnabled ? 'Enabled' : 'Paired', settings.portfolioSyncEnabled ? 'good' : 'neutral'],
-      revoked: ['Revoked', 'bad'],
-      mismatch: ['Mismatch', 'bad'],
-      error: ['Error', 'bad'],
+      unpaired: ['portfolio.badge.unpaired', 'neutral'],
+      paired: [
+        settings.portfolioSyncEnabled ? 'portfolio.badge.enabled' : 'portfolio.badge.paired',
+        settings.portfolioSyncEnabled ? 'good' : 'neutral',
+      ],
+      revoked: ['portfolio.badge.revoked', 'bad'],
+      mismatch: ['portfolio.badge.mismatch', 'bad'],
+      error: ['portfolio.badge.error', 'bad'],
     } as const;
-    const [label, className] = badgeConfig[portfolioStatus.connectionState];
-    badge.textContent = label;
+    const [labelKey, className] = badgeConfig[portfolioStatus.connectionState];
+    badge.textContent = t(labelKey);
     badge.classList.add(className);
   }
 
   setText('#portfolio-summary', portfolioSummary());
-  setHidden('#pair-form', !portfolioContractAvailable || portfolioStatus.connectionState !== 'unpaired');
+  setHidden('#pair-prompt', !portfolioContractAvailable || portfolioStatus.connectionState !== 'unpaired');
   setHidden('#portfolio-enable-row', !portfolioContractAvailable || !paired);
   setHidden('#portfolio-account', !portfolioStatus.steamId);
   if (portfolioStatus.steamId) {
-    setText('#portfolio-account', `Paired Steam ID: ${portfolioStatus.steamId}`);
+    setText('#portfolio-account', t('portfolio.steamId', { id: portfolioStatus.steamId }));
   }
 
   portfolioToggle.checked = settings.portfolioSyncEnabled;
   portfolioToggle.disabled = !portfolioContractAvailable || !paired || portfolioBusy || settingsBusy;
-  pairingCode.disabled = portfolioBusy;
-  pairButton.disabled = portfolioBusy;
   sourceFieldset.disabled = !portfolioContractAvailable || !paired || portfolioBusy || settingsBusy;
 
   for (const [source, id] of Object.entries(SOURCE_ELEMENT_IDS) as [PortfolioSource, string][]) {
@@ -696,14 +753,15 @@ function renderPortfolio(): void {
   setHidden('#portfolio-metrics', !showMetrics);
   setText('#portfolio-last-success', timeAgo(portfolioStatus.lastSuccessfulAt));
   setText('#portfolio-last-attempt', timeAgo(portfolioStatus.lastAttemptedAt));
-  setText('#portfolio-queued', `${portfolioStatus.queuedRecords.toLocaleString()} records`);
+  setText('#portfolio-queued', portfolioStatus.queuedRecords.toLocaleString());
 
   setHidden('#portfolio-actions', !portfolioContractAvailable || !hasPairing);
   setHidden('#sync-portfolio-btn', !paired);
   syncButton.disabled = portfolioBusy
     || !settings.portfolioSyncEnabled
     || !Object.values(settings.portfolioSources).some(Boolean);
-  syncButton.textContent = portfolioBusy ? 'Syncing…' : 'Sync now';
+  syncButton.textContent = portfolioBusy ? t('portfolio.syncing') : t('portfolio.syncNow');
+  unpairButton.textContent = t('portfolio.unpair');
   unpairButton.disabled = portfolioBusy;
 }
 
@@ -724,45 +782,17 @@ async function loadPortfolioStatus(): Promise<void> {
   renderPortfolio();
 }
 
-function resetLocalPortfolioConsent(): void {
-  settings = {
-    ...settings,
-    portfolioSyncEnabled: false,
-    portfolioSources: { ...DEFAULT_POPUP_SETTINGS.portfolioSources },
-  };
-}
+/*
+  `pairDevice` lived here and is gone with the code field it served.
 
-async function pairDevice(code: string): Promise<void> {
-  portfolioBusy = true;
-  clearNotice();
-  renderPortfolio();
-  try {
-    const response = await sendPopupMessage({
-      type: 'PAIR_DEVICE',
-      version: POPUP_PORTFOLIO_PROTOCOL_VERSION,
-      data: { code },
-    });
-    if (!isRecord(response) || !isRecord(response.status)) {
-      throw new Error('Invalid pairing response');
-    }
-    portfolioStatus = normalizePortfolioStatus(response.status, portfolioStatus);
-    // The service worker persists the same fail-closed baseline before it
-    // registers a new device. Mirror it immediately so a popup that loaded
-    // stale pre-pair consent cannot render uploads as enabled.
-    resetLocalPortfolioConsent();
-    element<HTMLInputElement>('#pairing-code-input').value = '';
-    showNotice('Device paired with CSFolder. Portfolio uploads are still off until you enable them.', 'success');
-  } catch (error) {
-    showNotice(pairingFailureNotice(error), 'error');
-  } finally {
-    portfolioBusy = false;
-    renderSettings();
-    renderPortfolio();
-  }
-}
+  Pairing is a one-click handshake on the website now — the background still
+  answers PAIR_DEVICE for that path, and the popup no longer offers a second,
+  harder way to reach the same state. Unpairing stays: it is the one direction
+  a user may want without leaving the browser.
+*/
 
 async function unpairDevice(): Promise<void> {
-  const confirmed = window.confirm('Unpair this browser from CSFolder? Pending local sync data will no longer upload.');
+  const confirmed = window.confirm(t('portfolio.unpairConfirm'));
   if (!confirmed) return;
 
   portfolioBusy = true;
@@ -777,10 +807,14 @@ async function unpairDevice(): Promise<void> {
       throw new Error('Invalid unpair response');
     }
     portfolioStatus = normalizePortfolioStatus(response.status, DEFAULT_PORTFOLIO_STATUS);
-    resetLocalPortfolioConsent();
-    showNotice('Device unpaired and portfolio uploads disabled.', 'success');
+    settings = {
+      ...settings,
+      portfolioSyncEnabled: false,
+      portfolioSources: { ...DEFAULT_POPUP_SETTINGS.portfolioSources },
+    };
+    showNotice(t('notice.unpaired'), 'success');
   } catch {
-    showNotice('Could not unpair this device. Nothing was deleted locally.', 'error');
+    showNotice(t('notice.unpairFailed'), 'error');
   } finally {
     portfolioBusy = false;
     renderSettings();
@@ -807,16 +841,16 @@ async function runManualSync(): Promise<void> {
       .filter((source) => source.enabled && source.warningCode);
     const warningCodes = new Set(warnedSources.map((source) => source.warningCode));
     const warningMessage = warningCodes.has('TRADE_HISTORY_TRUNCATED')
-      ? 'Trade History was partially synced. The newest records were uploaded; older records were not included in this run.'
+      ? t('notice.syncTruncated')
       : warningCodes.has('OVERSIZED_RECORDS_DROPPED')
-        ? 'Sync finished safely, but one or more oversized records were omitted.'
-        : 'Sync finished safely with a source warning. Review the source status for details.';
+        ? t('notice.syncOversized')
+        : t('notice.syncWarning');
     showNotice(
       skippedSources.length > 0
-        ? 'Sync finished, but one or more Steam sources were unavailable. Successful sources were uploaded safely.'
+        ? t('notice.syncPartial')
         : warnedSources.length > 0
           ? warningMessage
-          : 'Manual portfolio sync finished.',
+          : t('notice.syncDone'),
       skippedSources.length > 0 || warnedSources.length > 0 ? 'warning' : 'success',
     );
   } catch (error) {
@@ -830,374 +864,52 @@ async function runManualSync(): Promise<void> {
     } catch {
       cause = error instanceof Error && error.message ? ` (${error.message})` : '';
     }
-    showNotice(
-      `Portfolio sync did not finish${cause}. Safe queued records will retry without duplication.`,
-      'error',
-    );
+    showNotice(t('notice.syncFailed', { cause }), 'error');
   } finally {
     portfolioBusy = false;
     renderPortfolio();
   }
 }
 
-function formatUsdMinor(value: number): string {
-  return `$${(value / 100).toFixed(2)} USD`;
-}
-
-function parseUsdMinor(value: string): number | null {
-  const normalized = value.trim();
-  if (!/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(normalized)) return null;
-  const [whole = '0', fraction = ''] = normalized.split('.');
-  const parsed = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
-  return Number.isSafeInteger(parsed) && parsed >= 10 && parsed <= 10_000_000
-    ? parsed
-    : null;
-}
-
-function p2pReasonText(reason: P2PEligibilityReason): string {
-  const reasons: Readonly<Record<string, string>> = {
-    already_listed: 'This asset already has a listing.',
-    steam_account_mismatch: 'The active Steam account does not match the CSBOARD account.',
-    snapshot_missing: 'A complete inventory snapshot (contexts 2 and 16) is required.',
-    snapshot_stale: 'The inventory snapshot is stale. Sync the portfolio again.',
-    snapshot_superseded: 'A newer inventory snapshot exists. Refresh eligibility.',
-    asset_missing: 'This asset is missing from the latest complete inventory snapshot.',
-    asset_revision_unverified: 'CSBOARD cannot verify the current asset revision.',
-    not_tradable: 'Steam currently marks this asset as not tradable.',
-    on_hold: 'This asset is on trade hold.',
-    hold_not_ended: 'The Steam trade hold has not ended yet.',
-    reserved: 'This asset is reserved by another operation.',
-    active_trade: 'This asset is already part of an active trade.',
-    inventory_item_unavailable: 'The synchronized inventory item is unavailable.',
-  };
-  return reasons[reason.code] ?? reason.message;
-}
-
-function p2pFailureText(error: unknown): string {
-  const code = error instanceof Error ? error.message : '';
-  switch (code) {
-    case 'P2P_AUTH_REQUIRED':
-      return 'Sign in to CSBOARD, then refresh. No listing action is available while signed out.';
-    case 'P2P_ASSET_INELIGIBLE':
-      return 'This asset is no longer eligible. Refresh to see the current reason.';
-    case 'P2P_ASSET_REVISION_CHANGED':
-      return 'The asset changed after selection. Refresh and review the latest revision.';
-    case 'P2P_LISTING_UNAVAILABLE':
-      return 'The listing state changed. Refresh before trying again.';
-    case 'P2P_REVIEW_EXPIRED':
-    case 'P2P_REVIEW_NOT_FOUND':
-    case 'P2P_REVIEW_STALE':
-      return 'The review expired or changed. Request a new review.';
-    case 'P2P_RATE_LIMITED':
-      return 'CSBOARD is rate limiting listing actions. Wait, then request a new review.';
-    case 'P2P_REQUEST_REJECTED':
-      return 'CSBOARD rejected this listing action. Refresh eligibility and request a new review.';
-    default:
-      return 'P2P listing service is unavailable. Publishing and unpublishing are blocked.';
-  }
-}
-
-function isTerminalP2PConfirmError(error: unknown): boolean {
-  const code = error instanceof Error ? error.message : '';
-  return code === 'P2P_AUTH_REQUIRED' ||
-    code === 'P2P_LISTING_UNAVAILABLE' ||
-    code === 'P2P_REVIEW_EXPIRED' ||
-    code === 'P2P_REVIEW_NOT_FOUND' ||
-    code === 'P2P_REVIEW_STALE' ||
-    code === 'P2P_RATE_LIMITED' ||
-    code === 'P2P_REQUEST_REJECTED';
-}
-
-function selectedP2PAsset(): P2PEligibleAsset | null {
-  return p2pAssets.find((asset) => asset.operationalAssetId === selectedP2PAssetId) ?? null;
-}
-
-function replaceP2POptions(): void {
-  const select = element<HTMLSelectElement>('#p2p-asset-select');
-  const desiredOptions = p2pAssets.map(buildP2PAssetOption);
-  const currentOptions = Array.from(select.options, (option) => ({
-    value: option.value,
-    label: option.textContent ?? '',
-  }));
-  if (p2pAssetOptionsMatch(currentOptions, desiredOptions)) return;
-
-  const options = desiredOptions.map((model) => {
-    const option = document.createElement('option');
-    option.value = model.value;
-    option.textContent = model.label;
-    return option;
-  });
-  select.replaceChildren(...options);
-}
-
-function renderP2P(): void {
-  const badge = element<HTMLElement>('#p2p-state-badge');
-  const refreshButton = element<HTMLButtonElement>('#refresh-p2p-btn');
-  const select = element<HTMLSelectElement>('#p2p-asset-select');
-  const priceInput = element<HTMLInputElement>('#p2p-price-input');
-  const reviewButton = element<HTMLButtonElement>('#review-p2p-btn');
-  const confirmButton = element<HTMLButtonElement>('#confirm-p2p-btn');
-  const cancelButton = element<HTMLButtonElement>('#cancel-p2p-review-btn');
-
-  badge.classList.remove('neutral', 'good', 'warn', 'bad');
-  badge.textContent = p2pBusy ? 'Working' : p2pReview ? 'Review' : p2pAvailable ? 'Ready' : 'Unavailable';
-  badge.classList.add(p2pReview ? 'warn' : p2pAvailable ? 'good' : 'neutral');
-  refreshButton.disabled = p2pBusy || p2pReview !== null;
-  setText('#p2p-summary', p2pSummaryText);
-
-  const showWorkspace = p2pAvailable && p2pAssets.length > 0 && p2pReview === null;
-  setHidden('#p2p-workspace', !showWorkspace);
-  setHidden('#p2p-review', p2pReview === null);
-
-  if (p2pReview) {
-    const seconds = Math.max(0, Math.ceil((p2pReview.expiresAt - Date.now()) / 1_000));
-    setText('#p2p-review-action', p2pReview.action === 'create' ? 'Publish listing' : 'Unpublish listing');
-    setText('#p2p-review-item', p2pReview.marketHashName);
-    setText('#p2p-review-price', formatUsdMinor(p2pReview.priceMinor));
-    setText('#p2p-review-terms', p2pReview.termsVersion);
-    setText('#p2p-review-expiry', `One-time review expires in at most ${seconds} seconds.`);
-    confirmButton.textContent = p2pBusy
-      ? 'Confirming…'
-      : p2pReview.action === 'create' ? 'Confirm publish' : 'Confirm unpublish';
-    confirmButton.disabled = p2pBusy || seconds <= 0;
-    cancelButton.disabled = p2pBusy;
-    return;
-  }
-
-  replaceP2POptions();
-  if (!selectedP2PAssetId || !p2pAssets.some((asset) =>
-    asset.operationalAssetId === selectedP2PAssetId)) {
-    selectedP2PAssetId = p2pAssets[0]?.operationalAssetId ?? null;
-  }
-  select.value = selectedP2PAssetId ?? '';
-  select.disabled = p2pBusy;
-
-  const asset = selectedP2PAsset();
-  if (!asset) return;
-  const activeListing = Boolean(asset.listingId && asset.listingState === 'active');
-  const canPublish = asset.eligibility && !asset.listingId;
-  const reasons = [...asset.reasons];
-  if (asset.snapshotCompletedAt === null &&
-      !reasons.some((reason) => reason.code === 'snapshot_missing')) {
-    reasons.push({
-      code: 'snapshot_missing',
-      message: 'A complete inventory snapshot is required.',
-    });
-  }
-  if (asset.listingId && !activeListing) {
-    reasons.push({
-      code: 'listing_state_unavailable',
-      message: `Listing state ${asset.listingState ?? 'unknown'} cannot be unpublished here.`,
-    });
-  }
-
-  setText('#p2p-asset-name', asset.marketHashName);
-  setText('#p2p-snapshot-time', asset.snapshotCompletedAt
-    ? `Inventory snapshot: ${new Date(asset.snapshotCompletedAt).toLocaleString()} · context ${asset.contextId}`
-    : `No complete inventory snapshot · context ${asset.contextId}`);
-  const reasonList = element<HTMLUListElement>('#p2p-reasons');
-  reasonList.classList.toggle('good', reasons.length === 0 || activeListing);
-  const messages = activeListing
-    ? ['Active listing is eligible for unpublish.']
-    : reasons.length > 0
-      ? reasons.map(p2pReasonText)
-      : ['Eligible for a new P2P listing.'];
-  reasonList.replaceChildren(...messages.map((message) => {
-    const item = document.createElement('li');
-    item.textContent = message;
-    return item;
-  }));
-
-  setHidden('#p2p-price-field', activeListing);
-  priceInput.disabled = p2pBusy || !canPublish;
-  reviewButton.disabled = p2pBusy || (!activeListing && !canPublish);
-  reviewButton.textContent = p2pBusy
-    ? 'Requesting review…'
-    : activeListing ? 'Review unpublish' : 'Review publish';
-}
-
-async function loadP2PAssets(): Promise<void> {
-  p2pBusy = true;
-  p2pSummaryText = 'Checking current P2P eligibility…';
-  renderP2P();
-  try {
-    const response = await sendPopupMessage({
-      type: 'GET_P2P_ELIGIBLE_ASSETS',
-      version: POPUP_P2P_PROTOCOL_VERSION,
-    });
-    if (!isRecord(response) || !Array.isArray(response.assets)) {
-      throw new Error('P2P_INVALID_ELIGIBILITY_RESPONSE');
-    }
-    const normalized = response.assets.map(normalizeP2PAsset);
-    if (normalized.some((asset) => asset === null)) {
-      throw new Error('P2P_INVALID_ELIGIBILITY_RESPONSE');
-    }
-    const assets = normalized as P2PEligibleAsset[];
-    if (new Set(assets.map((asset) => asset.operationalAssetId)).size !== assets.length) {
-      throw new Error('P2P_INVALID_ELIGIBILITY_RESPONSE');
-    }
-    p2pAssets = assets;
-    p2pAvailable = true;
-    p2pSummaryText = assets.length > 0
-      ? 'Select your asset, request a bound review, then confirm with a separate click.'
-      : 'No synchronized assets are available. Run a complete portfolio inventory sync first.';
-    if (!assets.some((asset) => asset.operationalAssetId === selectedP2PAssetId)) {
-      selectedP2PAssetId = assets[0]?.operationalAssetId ?? null;
-    }
-  } catch (error) {
-    p2pAssets = [];
-    selectedP2PAssetId = null;
-    p2pAvailable = false;
-    p2pSummaryText = p2pFailureText(error);
-  } finally {
-    p2pBusy = false;
-    renderP2P();
-  }
-}
-
-async function prepareP2PReview(): Promise<void> {
-  const asset = selectedP2PAsset();
-  if (!asset) return;
-  const activeListing = Boolean(asset.listingId && asset.listingState === 'active');
-  let priceMinor: number | null = null;
-  if (!activeListing) {
-    priceMinor = parseUsdMinor(element<HTMLInputElement>('#p2p-price-input').value);
-    if (priceMinor === null) {
-      showNotice('Enter a valid USD price between $0.10 and $100,000.00.', 'error');
-      element<HTMLInputElement>('#p2p-price-input').focus();
-      return;
-    }
-  }
-
-  p2pBusy = true;
-  clearNotice();
-  renderP2P();
-  try {
-    const data = activeListing
-      ? {
-          action: 'unpublish' as const,
-          operationalAssetId: asset.operationalAssetId,
-          assetRevision: asset.assetRevision,
-          listingId: asset.listingId!,
-        }
-      : {
-          action: 'create' as const,
-          operationalAssetId: asset.operationalAssetId,
-          assetRevision: asset.assetRevision,
-          priceMinor: priceMinor!,
-        };
-    const response = await sendPopupMessage({
-      type: 'PREPARE_P2P_LISTING',
-      version: POPUP_P2P_PROTOCOL_VERSION,
-      data,
-    });
-    const review = isRecord(response) ? normalizeP2PReview(response.review) : null;
-    const exactBinding = review && review.operationalAssetId === asset.operationalAssetId
-      && review.assetRevision === asset.assetRevision
-      && review.marketHashName === asset.marketHashName
-      && (activeListing
-        ? review.action === 'unpublish' && review.listingId === asset.listingId
-        : review.action === 'create' && review.listingId === null && review.priceMinor === priceMinor);
-    if (!review || !exactBinding) throw new Error('P2P_REVIEW_BINDING_MISMATCH');
-    p2pReview = review;
-    p2pSummaryText = 'Review the exact item, action, price, and terms before confirming.';
-  } catch (error) {
-    showNotice(p2pFailureText(error), 'error');
-  } finally {
-    p2pBusy = false;
-    renderP2P();
-  }
-}
-
-async function cancelP2PReview(): Promise<void> {
-  const review = p2pReview;
-  p2pReview = null;
-  p2pSummaryText = 'Listing review cancelled. No listing action was committed.';
-  renderP2P();
-  if (!review) return;
-  try {
-    await sendPopupMessage({
-      type: 'CANCEL_P2P_LISTING_REVIEW',
-      version: POPUP_P2P_PROTOCOL_VERSION,
-      data: { reviewId: review.reviewId },
-    });
-  } catch {
-    // The backend intent remains harmless and expires independently. The local
-    // opaque handle is already gone, so it cannot be confirmed from this popup.
-  }
-}
-
-async function confirmP2PReview(): Promise<void> {
-  const review = p2pReview;
-  if (!review) return;
-  let refreshAfter = false;
-  p2pBusy = true;
-  clearNotice();
-  renderP2P();
-  try {
-    const response = await sendPopupMessage({
-      type: 'CONFIRM_P2P_LISTING',
-      version: POPUP_P2P_PROTOCOL_VERSION,
-      data: { reviewId: review.reviewId },
-    }, 15_000);
-    if (!isRecord(response) || response.success !== true ||
-        response.action !== review.action || typeof response.listingId !== 'string') {
-      throw new Error('P2P_INVALID_BACKEND_RESPONSE');
-    }
-    p2pReview = null;
-    refreshAfter = true;
-    showNotice(
-      review.action === 'create' ? 'P2P listing published.' : 'P2P listing unpublished.',
-      'success',
-    );
-  } catch (error) {
-    if (isTerminalP2PConfirmError(error)) {
-      p2pReview = null;
-      refreshAfter = true;
-      showNotice(p2pFailureText(error), 'error');
-    } else {
-      // The result may have committed before the response was lost. Keep the
-      // opaque review handle and retry the same intent/idempotency binding;
-      // never create a fresh listing intent for an ambiguous result.
-      p2pReview = review;
-      p2pSummaryText = 'Commit result is unknown. Retry Confirm to reuse the same one-time intent and idempotency key.';
-      showNotice('Could not verify the commit result. You can safely retry Confirm before this review expires.', 'warning');
-    }
-  } finally {
-    p2pBusy = false;
-    renderP2P();
-  }
-  if (refreshAfter) await loadP2PAssets();
-}
-
 async function refreshPrices(): Promise<void> {
   const button = element<HTMLButtonElement>('#refresh-prices-btn');
   clearNotice();
   button.disabled = true;
-  button.textContent = 'Refreshing…';
+  button.textContent = t('prices.refreshing');
 
   const result = await sendTypedMessage({ type: 'REFRESH_PRICES' }, 30_000);
   if (result.ok && result.value.success) {
-    showNotice(`Loaded ${result.value.count.toLocaleString()} price rows.`, 'success');
+    showNotice(t('notice.pricesLoaded', { count: result.value.count.toLocaleString() }), 'success');
     await loadPriceStatus();
   } else {
-    showNotice('Price refresh failed. Existing cached prices were kept.', 'error');
+    showNotice(t('notice.pricesFailed'), 'error');
   }
   button.disabled = false;
-  button.textContent = 'Refresh';
+  button.textContent = t('prices.refresh');
+}
+
+let priceStatus: { count: number; lastFetched: number | null } | null = null;
+
+function renderPriceStatus(): void {
+  if (!priceStatus) {
+    setText('#prices-count', t('prices.cacheUnknown'));
+    setText('#prices-updated', '');
+    return;
+  }
+  setText('#prices-count', priceStatus.count > 0
+    ? t('prices.cache', { count: priceStatus.count.toLocaleString() })
+    : t('prices.cacheEmpty'));
+  setText('#prices-updated', priceStatus.lastFetched
+    ? t('prices.updated', { ago: timeAgo(priceStatus.lastFetched) })
+    : t('prices.updatedNever'));
 }
 
 async function loadPriceStatus(): Promise<void> {
   const result = await sendTypedMessage({ type: 'GET_PRICE_ENGINE_STATUS' });
-  if (!result.ok) {
-    setText('#prices-count', 'Price data: —');
-    setText('#prices-updated', 'Cache status unavailable');
-    return;
-  }
-  setText('#prices-count', `Price data: ${result.value.count.toLocaleString()}`);
-  setText('#prices-updated', result.value.lastFetched
-    ? `Updated ${timeAgo(result.value.lastFetched)}`
-    : 'Never fetched');
+  priceStatus = result.ok
+    ? { count: result.value.count, lastFetched: result.value.lastFetched }
+    : null;
+  renderPriceStatus();
 }
 
 function bindEvents(): void {
@@ -1211,6 +923,64 @@ function bindEvents(): void {
     if (isSupportedPriceSource(value)) void updateSettings({ priceSource: value });
   });
 
+  element<HTMLInputElement>('#gift-accept-toggle').addEventListener('change', (event) => {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    void updateSettings(
+      { autoAcceptGifts: enabled },
+      { successMessage: enabled ? t('notice.giftsOn') : t('notice.giftsOff') },
+    );
+  });
+
+  element<HTMLInputElement>('#chat-offers-toggle').addEventListener('change', (event) => {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    void updateSettings(
+      { chatSteamOffers: enabled },
+      { successMessage: enabled ? t('notice.chatOffersOn') : t('notice.chatOffersOff') },
+    );
+  });
+
+  element<HTMLInputElement>('#sales-notifications-toggle').addEventListener('change', (event) => {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    void updateSettings(
+      { salesNotifications: enabled },
+      { successMessage: enabled ? t('notice.notifyOn') : t('notice.notifyOff') },
+    );
+  });
+
+  /*
+    One message for all three sites, in both directions.
+
+    The four separate sentences this replaced ("CSFloat overlay enabled.",
+    "BetterBuff tools disabled on Buff163.", …) told the user what he had just
+    clicked. What he cannot see is that the tab already open does not change
+    until it reloads, so that is the only thing worth a notice.
+  */
+  for (const { selector, key } of SITE_TOGGLES) {
+    element<HTMLInputElement>(selector).addEventListener('change', (event) => {
+      const enabled = (event.currentTarget as HTMLInputElement).checked;
+      void updateSettings(
+        { [key]: enabled },
+        { successMessage: t('notice.reloadTab') },
+      );
+    });
+  }
+
+  /*
+    Language is a popup preference, not an extension setting.
+
+    It never leaves this browser and nothing in the background reads it, so it
+    lives under its own storage key rather than in the settings contract the
+    service worker validates and csboard can sync.
+  */
+  element<HTMLSelectElement>('#language-select').addEventListener('change', (event) => {
+    const preference = normalizeLocalePreference((event.currentTarget as HTMLSelectElement).value);
+    localePreference = preference;
+    activateLocale(resolveLocale(preference));
+    applyTranslations();
+    renderAll();
+    void saveLocalePreference(preference);
+  });
+
   element<HTMLInputElement>('#sync-preferences-toggle').addEventListener('change', (event) => {
     const enabled = (event.currentTarget as HTMLInputElement).checked;
     void (async () => {
@@ -1219,47 +989,16 @@ function bindEvents(): void {
     })();
   });
 
-  element<HTMLInputElement>('#csfloat-overlay-toggle').addEventListener('change', (event) => {
-    const enabled = (event.currentTarget as HTMLInputElement).checked;
-    void updateSettings(
-      { showCsboardPricesOnCsfloat: enabled },
-      { successMessage: enabled ? 'CSFloat overlay enabled.' : 'CSFloat overlay disabled.' },
-    );
-  });
-
-  element<HTMLInputElement>('#betterbuff-toggle').addEventListener('change', (event) => {
-    const enabled = (event.currentTarget as HTMLInputElement).checked;
-    void updateSettings(
-      { showBetterBuffOnBuff: enabled },
-      {
-        successMessage: enabled
-          ? 'BetterBuff tools enabled on Buff163.'
-          : 'BetterBuff tools disabled on Buff163.',
-      },
-    );
-  });
-
   element<HTMLButtonElement>('#sync-preferences-btn').addEventListener('click', () => {
     void syncPreferencesNow();
   });
 
-  element<HTMLFormElement>('#pair-form').addEventListener('submit', (event) => {
-    event.preventDefault();
-    const input = element<HTMLInputElement>('#pairing-code-input');
-    const code = input.value.trim().toUpperCase();
-    if (!/^CSF-[2-9A-HJ-NP-Z]{4}(?:-[2-9A-HJ-NP-Z]{4}){3}$/.test(code)) {
-      showNotice('Enter the one-time code shown by CSFolder.', 'error');
-      input.focus();
-      return;
-    }
-    void pairDevice(code);
-  });
 
   element<HTMLInputElement>('#portfolio-sync-toggle').addEventListener('change', (event) => {
     const enabled = (event.currentTarget as HTMLInputElement).checked;
     void updateSettings(
       { portfolioSyncEnabled: enabled },
-      { successMessage: enabled ? 'Portfolio uploads enabled.' : 'Portfolio uploads paused.' },
+      { successMessage: enabled ? t('notice.uploadsOn') : t('notice.uploadsOff') },
     );
   });
 
@@ -1281,41 +1020,50 @@ function bindEvents(): void {
   element<HTMLButtonElement>('#unpair-device-btn').addEventListener('click', () => {
     void unpairDevice();
   });
-  element<HTMLButtonElement>('#refresh-p2p-btn').addEventListener('click', () => {
-    void loadP2PAssets();
-  });
-  element<HTMLSelectElement>('#p2p-asset-select').addEventListener('change', (event) => {
-    selectedP2PAssetId = (event.currentTarget as HTMLSelectElement).value;
-    element<HTMLInputElement>('#p2p-price-input').value = '';
-    renderP2P();
-  });
-  element<HTMLButtonElement>('#review-p2p-btn').addEventListener('click', () => {
-    void prepareP2PReview();
-  });
-  element<HTMLButtonElement>('#confirm-p2p-btn').addEventListener('click', () => {
-    void confirmP2PReview();
-  });
-  element<HTMLButtonElement>('#cancel-p2p-review-btn').addEventListener('click', () => {
-    void cancelP2PReview();
-  });
   element<HTMLButtonElement>('#refresh-prices-btn').addEventListener('click', () => {
     void refreshPrices();
   });
+  element<HTMLButtonElement>('#steam-refresh-btn').addEventListener('click', () => {
+    void requestSteamRefreshAccess();
+  });
+}
+
+/** Every panel that holds translated text, re-run when the locale changes. */
+function renderAll(): void {
+  renderSteamSession();
+  renderAuth();
+  renderSettings();
+  renderPortfolio();
+  renderPriceStatus();
 }
 
 async function init(): Promise<void> {
   const loginButton = element<HTMLAnchorElement>('#login-btn');
   loginButton.href = SITE_BASE;
+
+  /*
+    Translate before the first paint, then again after each load resolves.
+
+    `initI18n` is awaited here rather than raced with the data loads: it reads
+    one local storage key, and a popup that renders English for 30ms and then
+    swaps to Russian in front of the user looks broken in a way the saved
+    round-trip does not pay for.
+  */
+  localePreference = await loadLocalePreference();
+  await initI18n();
+  element<HTMLSelectElement>('#language-select').value = localePreference;
+  applyTranslations();
+
   bindEvents();
-  renderSettings();
-  renderPortfolio();
-  renderP2P();
+  watchSteamSession();
+  renderAll();
 
   await Promise.allSettled([
+    loadSteamSession(),
+    loadSteamRefreshAccess(),
     checkAuth(),
     loadSettings(),
     loadPortfolioStatus(),
-    loadP2PAssets(),
     loadPriceStatus(),
   ]);
 }

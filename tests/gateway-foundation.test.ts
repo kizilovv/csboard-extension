@@ -191,7 +191,9 @@ async function run(): Promise<void> {
     extensionVersion: '1.1.0',
   });
   assert(externalStatus.ok && Object.keys(externalStatus.data).sort().join(',') ===
-    'capabilityVersion,extensionVersion,installed', 'external response is status-only');
+    // `steamAccess` (1.1.42): one boolean, whether the optional steampowered.com access
+    // is granted in this browser. Still status and nothing else.
+    'capabilityVersion,extensionVersion,installed,steamAccess,steamSession', 'external response is status-only');
   const forbiddenExternal = dispatchExternalStatus({
     version: 1,
     type: 'GET_EXTENSION_STATUS',
@@ -303,13 +305,14 @@ async function run(): Promise<void> {
 
   const steamFetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.startsWith('https://steamcommunity.com/')) {
-      const response = new Response(
-        '<div data-loyalty_webapi_token="abcdefghijklmnopqrstuvwxyz123456"></div>',
-        { status: 200 },
-      );
-      Object.defineProperty(response, 'url', { value: url });
-      return response;
+    if (url.startsWith('https://store.steampowered.com/')) {
+      // The store's points-shop config: where the token lives since 2026-11-25.
+      const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+      const token = `${part({ alg: 'EdDSA' })}.${part({ sub: '76561198000000000', exp: 4_000_000_000 })}.${'s'.repeat(40)}`;
+      return new Response(JSON.stringify({ success: 1, data: { webapi_token: token } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     return new Response(JSON.stringify({
       response: {

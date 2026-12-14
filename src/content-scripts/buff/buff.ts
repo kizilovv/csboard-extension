@@ -190,7 +190,17 @@ async function reloadLocalState(): Promise<void> {
       csboardPrices: numberMap(values[CSBOARD_PRICES_KEY]),
     };
 
-    if (settings.showBetterBuffOnBuff === true) enableEnhancements();
+    /*
+      The Buff switch is re-read here rather than at boot: this function already
+      re-runs on every settings change, so flipping it takes the overlay down
+      (and puts it back) without a reload — which is what a user who just turned
+      Buff off in the popup expects to see on the page he is looking at.
+
+      The legacy master is still ANDed in for a profile that predates migration
+      4, exactly as `shared/enhancements` does for the other two sites.
+    */
+    const enhancementsOn = settings.enhancementsEnabled !== false;
+    if (enhancementsOn && settings.showBetterBuffOnBuff === true) enableEnhancements();
     else disableEnhancements();
   } catch {
     if (generation === stateGeneration) disableEnhancements();

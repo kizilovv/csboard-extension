@@ -173,6 +173,37 @@ if (popupBuildHtml.includes('popup.ts')) {
 writeFileSync(resolve(popupBuildDir, 'popup.html'), popupBuildHtml);
 cpSync(resolve(SRC, 'popup/popup.css'), resolve(popupBuildDir, 'popup.css'));
 
+// ── Build the notary prover ──────────────────────────────────
+// An offscreen page and the module worker it starts (src/offscreen/). The
+// worker loads tlsn-wasm at run time from vendor/, copied exactly as published:
+// its glue locates the .wasm and its thread script relative to its own URL, and
+// the thread script imports the glue back by relative path, so the layout is
+// part of the package.
+console.log('Building notary prover...');
+const offscreenBuildDir = resolve(BUILD, 'offscreen');
+mkdirSync(offscreenBuildDir, { recursive: true });
+bundle('offscreen-notary', {
+  ...common,
+  entryPoints: [stagedEntry(STAGING_ROOT, BUNDLE_SRC, 'offscreen/notary.ts')],
+  outfile: resolve(offscreenBuildDir, 'notary.js'),
+});
+bundle('offscreen-notary-worker', {
+  ...common,
+  entryPoints: [stagedEntry(STAGING_ROOT, BUNDLE_SRC, 'offscreen/notary-worker.ts')],
+  outfile: resolve(offscreenBuildDir, 'notary-worker.js'),
+  format: 'esm',
+});
+cpSync(resolve(SRC, 'offscreen/notary.html'), resolve(offscreenBuildDir, 'notary.html'));
+
+const tlsnPackageDir = resolve(__dirname, 'node_modules/tlsn-wasm');
+const tlsnPackage = JSON.parse(readFileSync(resolve(tlsnPackageDir, 'package.json'), 'utf8'));
+const tlsnBuildDir = resolve(BUILD, 'vendor/tlsn-wasm');
+mkdirSync(tlsnBuildDir, { recursive: true });
+for (const name of ['tlsn_wasm.js', 'tlsn_wasm_bg.wasm']) {
+  cpSync(resolve(tlsnPackageDir, name), resolve(tlsnBuildDir, name));
+}
+cpSync(resolve(tlsnPackageDir, 'snippets'), resolve(tlsnBuildDir, 'snippets'), { recursive: true });
+
 // ── Build content scripts ────────────────────────────────────
 const contentScripts = [
   { entry: 'content-scripts/steam/trade-offer.ts', out: 'content/trade-offer.js' },
@@ -249,9 +280,33 @@ const buildManifest = {
   })),
 };
 
+/*
+  The declarative ruleset is a manifest path too, and it is easy to forget.
+
+  Chrome refuses to LOAD an extension whose rule_resources point at a file that
+  is not in the package — the whole add-on fails, not just the rule. The source
+  manifest names `src/steamcommunity_ruleset.json`; the packaged one has no
+  `src/`, so rewrite the path here and copy the file below.
+*/
+if (srcManifest.declarative_net_request?.rule_resources) {
+  buildManifest.declarative_net_request = {
+    ...srcManifest.declarative_net_request,
+    rule_resources: srcManifest.declarative_net_request.rule_resources.map((r) => ({
+      ...r,
+      path: r.path.split('/').pop(),
+    })),
+  };
+}
+
 writeFileSync(resolve(BUILD, 'manifest.json'), JSON.stringify(buildManifest, null, 2));
 
 // ── Copy static assets ────────────────────────────────────────
+
+// Declarative net request rulesets, named by the manifest above.
+for (const r of srcManifest.declarative_net_request?.rule_resources ?? []) {
+  const name = r.path.split('/').pop();
+  cpSync(resolve(SRC, name), resolve(BUILD, name));
+}
 
 // Styles
 mkdirSync(resolve(BUILD, 'styles'), { recursive: true });
@@ -320,6 +375,17 @@ for (const packageName of [...bundledPackages].sort()) {
       readFileSync(resolve(packageDir, licenseName), 'utf8'),
   );
 }
+
+// tlsn-wasm is copied, not bundled, so it is in no dependency graph above; and
+// it publishes no license file, only the expression in its manifest. Record
+// exactly that rather than a text nobody upstream wrote.
+writeFileSync(
+  resolve(licenseDir, 'tlsn-wasm.txt'),
+  `tlsn-wasm ${tlsnPackage.version} (${tlsnPackage.license})\n\n` +
+    `Shipped unmodified under vendor/tlsn-wasm/. Upstream publishes no license text in the\n` +
+    `package; the license expression above is the one declared in its package.json.\n` +
+    `Source: ${String(tlsnPackage.repository?.url ?? '').replace(/^git\+/, '')}\n`,
+);
 
 // Final sweep — guarantees we never leave Chrome-reserved or duplicate files
 // behind, regardless of previous state.

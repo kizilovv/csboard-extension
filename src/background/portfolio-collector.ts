@@ -10,6 +10,7 @@ import {
   type PortfolioSyncChunkPayload,
   type PortfolioTradeDto,
 } from '../shared/gateway-dto';
+import { STEAM_TOKEN_REFUSED } from '../shared/steam-no-token';
 import {
   assertPortfolioSnapshot,
   chunkPortfolioSnapshot,
@@ -132,7 +133,8 @@ function isSteamSessionFailure(error: unknown): boolean {
   if (!(error instanceof GatewayPayloadError)) return false;
   const reason = error.safeContext['reason'];
   const status = steamFailureStatus(error);
-  return reason === 'steam-session-unavailable' ||
+  // `steam-token-refused` (1.1.48) is the same 401/403, said twice by Steam: still a sign-in to make.
+  return reason === 'steam-session-unavailable' || reason === STEAM_TOKEN_REFUSED ||
     ((status === 401 || status === 403) && reason === 'steam-read-failed');
 }
 

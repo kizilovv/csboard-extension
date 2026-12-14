@@ -30,6 +30,7 @@ import {
   type WalletFeeInfo,
 } from '../../shared/steam-fees';
 import { getOrderBook, rateLimitSecondsLeft } from '../../shared/market-orders';
+import { whenSiteEnabled } from '../../shared/enhancements';
 import {
   authorizeListingRemovalFromUserGesture,
   batchStopReasonForError,
@@ -147,8 +148,17 @@ function ensurePanel(): HTMLElement | null {
   panel.id = 'csboard-market-home';
   panel.className = 'csboard-market-home';
 
+  // #myMarketTabs is a fixed-height rail (30px) whose own children — the tab
+  // strip and the "Sell an item" button — are absolutely positioned. A block
+  // placed inside it is drawn over by the tabs and spills onto the listing
+  // table below, so the panel goes after the rail, in normal flow.
+  const tabWell = document.getElementById('myMarketTabs');
+  if (tabWell) {
+    tabWell.insertAdjacentElement('afterend', panel);
+    return panel;
+  }
+
   const anchor =
-    document.getElementById('myMarketTabs') ??
     document.querySelector('.market_header_text') ??
     document.querySelector('#mainContents');
   if (!anchor) return null;
@@ -423,8 +433,11 @@ function init(): void {
   logger.info('Market home ready', { walletFromPage: wallet.fromPage });
 }
 
+/* The master switch is checked here, once, before anything is drawn. */
+const bootstrap = () => { init(); };
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', () => whenSiteEnabled('steam', bootstrap));
 } else {
-  init();
+  whenSiteEnabled('steam', bootstrap);
 }

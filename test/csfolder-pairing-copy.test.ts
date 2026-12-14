@@ -2,29 +2,34 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assertPairingCode } from '../src/shared/gateway-dto.js';
+import { en } from '../src/shared/locales/en.ts';
+import { ru } from '../src/shared/locales/ru.ts';
 
 const popupHtml = readFileSync(new URL('../src/popup/popup.html', import.meta.url), 'utf8');
 const popupSource = readFileSync(new URL('../src/popup/popup.ts', import.meta.url), 'utf8');
 
-test('portfolio pairing UI names CSFolder as the one-time-code authority', () => {
-  assert.match(popupHtml, /Secure CSFolder portfolio sync/);
-  assert.match(popupHtml, /Enter code from CSFolder/);
+test('portfolio pairing UI sends the user to CSFolder, and never asks for a code', () => {
+  assert.match(popupHtml, /data-i18n="portfolio\.eyebrow"/);
+  assert.match(popupHtml, /https:\/\/csfolder\.com\/portfolio\?/);
+  // The confirm text moved into the dictionaries with everything else the user
+  // reads; what matters is that unpairing still asks before it happens.
+  assert.match(popupSource, /window\.confirm\(t\('portfolio\.unpairConfirm'\)\)/);
+  assert.match(en['portfolio.unpairConfirm'], /CSFolder/);
+  assert.match(ru['portfolio.unpairConfirm'], /CSFolder/);
+
+  /*
+    The code field is gone, and staying gone is the assertion now.
+
+    It asked the user to fetch a 5-minute string from CSFolder and retype it
+    into a browser popup, for a handshake the website performs in one click.
+    This used to check the field named CSFolder rather than CSBOARD as the
+    authority for that code; with no field there is no authority to name, and
+    what matters is that nothing here invites a code again.
+  */
+  assert.doesNotMatch(popupHtml, /pairing-code-input/);
+  assert.doesNotMatch(popupHtml, /Enter code from/);
+  assert.doesNotMatch(popupSource, /pairing-code-input/);
   assert.doesNotMatch(popupHtml, /Enter code from CSBOARD/);
-
-  assert.match(popupSource, /one-time code from CSFolder/);
-  assert.match(popupSource, /Unpair this browser from CSFolder\?/);
-  assert.match(popupSource, /\^CSF-\[2-9A-HJ-NP-Z\]/);
-  assert.doesNotMatch(popupSource, /one-time code from CSBOARD/);
-});
-
-test('unpaired help CTA opens the CSFolder extension import tab directly', () => {
-  const href = /<a class="text-button" href="([^"]+)"[^>]*>CSFolder portfolio<\/a>/
-    .exec(popupHtml)?.[1];
-
-  assert.equal(
-    href,
-    'https://csfolder.com/portfolio/import?tab=csboard-extension&amp;utm_source=csboard_extension&amp;utm_medium=pairing',
-  );
 });
 
 test('gateway accepts only the exact CSFolder human-safe pairing-code contract', () => {

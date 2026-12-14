@@ -13,14 +13,11 @@ declare const __brand: unique symbol;
 type Brand<T, B extends string> = T & { readonly [__brand]: B };
 
 import type {
-  P2PEligibleAsset,
-  P2PListingCommitResult,
-  P2PListingReview,
-  PrepareP2PListingRequest,
   PopupSettingsV2,
   PricePreferenceSyncStatus,
   PortfolioSyncStatus as PopupPortfolioSyncStatus,
 } from '../popup/contracts';
+import type { SteamSessionSnapshot } from './steam-session-state';
 
 export type SteamId64 = Brand<string, 'SteamId64'>;
 export type TradeOfferId = Brand<string, 'TradeOfferId'>;
@@ -305,6 +302,9 @@ export type ExtensionMessage =
   // exact-origin internal content-script boundary and is never stored, logged,
   // returned, or exposed through onMessageExternal.
   | { type: 'GET_STEAM_READ_SESSION_STATUS' }
+  // Popup only: re-check a stored "no Steam login" verdict. Answers ok/missing,
+  // never an account id.
+  | { type: 'CHECK_STEAM_SESSION'; version: 1 }
   | { type: 'GET_TRADE_HOLD_ITEMS'; data: { steamId: SteamId64 } }
   | { type: 'CLEAR_STEAM_READ_SESSION' }
   | {
@@ -329,11 +329,6 @@ export type ExtensionMessage =
   | { type: 'UNPAIR_DEVICE'; version: 1 }
   | { type: 'RUN_MANUAL_SYNC'; version: 1 }
   | { type: 'GET_PORTFOLIO_SYNC_STATUS'; version: 1 }
-  // P2P publication. Popup-only, user-reviewed, listing actions only.
-  | { type: 'GET_P2P_ELIGIBLE_ASSETS'; version: 1 }
-  | { type: 'PREPARE_P2P_LISTING'; version: 1; data: PrepareP2PListingRequest }
-  | { type: 'CONFIRM_P2P_LISTING'; version: 1; data: { reviewId: string } }
-  | { type: 'CANCEL_P2P_LISTING_REVIEW'; version: 1; data: { reviewId: string } }
   ;
 
 // Extract the type string for runtime checks
@@ -359,6 +354,7 @@ export type MessageResponseMap = {
     sync?: PricePreferenceSyncStatus;
   };
   GET_STEAM_READ_SESSION_STATUS: { ready: boolean };
+  CHECK_STEAM_SESSION: SteamSessionSnapshot;
   GET_TRADE_HOLD_ITEMS: TradeHoldStatus;
   CLEAR_STEAM_READ_SESSION: { success: true };
   OFFER_STEAM_PAGE_CREDENTIAL: { accepted: true; syncTriggered: boolean };
@@ -371,10 +367,6 @@ export type MessageResponseMap = {
   UNPAIR_DEVICE: { status: PopupPortfolioSyncStatus };
   RUN_MANUAL_SYNC: { status: PopupPortfolioSyncStatus };
   GET_PORTFOLIO_SYNC_STATUS: { status: PopupPortfolioSyncStatus };
-  GET_P2P_ELIGIBLE_ASSETS: { assets: readonly P2PEligibleAsset[] };
-  PREPARE_P2P_LISTING: { review: P2PListingReview };
-  CONFIRM_P2P_LISTING: P2PListingCommitResult;
-  CANCEL_P2P_LISTING_REVIEW: { success: true };
 };
 
 // Type-safe response extraction
@@ -415,6 +407,9 @@ export const STORAGE_KEYS = {
   STORAGE_VERSION: 'csboard_storage_version',
   // P2P active trades — polled by alarm for status changes
   P2P_ACTIVE_TRADES: 'csboard_p2p_active_trades',
+  // CS2 wear/pattern per asset id, so a reloaded page does not re-read a
+  // partner's whole Steam inventory for floats it already knows
+  ASSET_PROPERTY_CACHE: 'csboard_asset_property_cache',
 } as const;
 
 export type StorageKey = typeof STORAGE_KEYS[keyof typeof STORAGE_KEYS];
@@ -444,6 +439,20 @@ export interface StorageSchema {
   [STORAGE_KEYS.LAST_SEEN_BOARD]: string; // ISO timestamp
   [STORAGE_KEYS.STORAGE_VERSION]: number;
   [STORAGE_KEYS.P2P_ACTIVE_TRADES]: P2PActiveTrade[];
+  [STORAGE_KEYS.ASSET_PROPERTY_CACHE]: Record<string, CachedAssetProperties>;
+}
+
+/**
+ * CS2 asset metadata, keyed by asset id and kept deliberately short because
+ * thousands of these share one storage value: `f`loat, pattern `s`eed,
+ * `d`efindex, `p`aintindex, cached-at `t`ime.
+ */
+export interface CachedAssetProperties {
+  f?: number;
+  s?: number;
+  d?: number;
+  p?: number;
+  t: number;
 }
 
 export interface PortfolioSourceSettings {
@@ -464,6 +473,40 @@ export interface PortfolioSyncStatus {
 }
 
 export interface ExtensionSettings {
+  /*
+    The master switch for everything this extension DRAWS.
+
+    Off means no content script touches a page: no overlays, no float badges,
+    no comparison links, on Steam, CSFloat or Buff alike. The per-site toggles
+    below stay as they are and take effect again the moment it is switched back
+    on — this is a mute, not a reset.
+
+    It deliberately does NOT stop P2P delivery. A seller who wanted the page
+    decorations gone would otherwise silently stop delivering the sales he has
+    already accepted, and cancelling a Steam offer for an order csboard has
+    closed is the one job only his browser can do. Those run regardless.
+  */
+  enhancementsEnabled: boolean;
+  /*
+    Desktop notification when a sale arrives and needs the seller.
+
+    Separate from the master switch above, which is about pages: this one leaves
+    the browser entirely and lands on the operating system, so it gets its own
+    consent rather than riding on a toggle about overlays.
+  */
+  salesNotifications: boolean;
+  /**
+   * Report the Steam offers between the user and his CSBoard chat partners, so
+   * both of them see those offers in their thread (chat-steam-offers.ts). Only
+   * offers with people he chats with ever leave the browser. On by default.
+   */
+  chatSteamOffers: boolean;
+  /*
+    Accept incoming offers that take nothing — deliveries, gifts — while the
+    browser runs (`background/gift-auto-accept.ts`). OFF by default and never
+    migrated on: it acts on the user's Steam account, so only he turns it on.
+  */
+  autoAcceptGifts: boolean;
   showPriceOverlays: boolean;
   showFloatValues: boolean;
   notifyNewBoards: boolean;
@@ -473,6 +516,16 @@ export interface ExtensionSettings {
   checkBoardsIntervalMinutes: number;
   /** One-way CSBOARD -> extension currency/source sync. Existing behavior stays on. */
   followCsboardSettings: boolean;
+  /*
+    Per-site switches for what the extension DRAWS, one per host surface.
+
+    They replaced a single master switch: "off everywhere" was the only shape
+    the old control could express, and the popup then needed a second row per
+    site anyway. `enhancementsEnabled` above is still honoured as an AND, so a
+    profile stored before this split keeps whatever it had until migration 4
+    folds it into these three.
+  */
+  showOnSteam: boolean;
   /** Show CSBOARD price comparison UI on csfloat.com. */
   showCsboardPricesOnCsfloat: boolean;
   /** Opt-in BetterBuff-style read-only enhancements on buff.163.com. */
@@ -483,6 +536,10 @@ export interface ExtensionSettings {
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
+  enhancementsEnabled: true,
+  salesNotifications: true,
+  chatSteamOffers: true,
+  autoAcceptGifts: false,
   showPriceOverlays: true,
   showFloatValues: true,
   notifyNewBoards: true,
@@ -491,6 +548,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   showBuffBuyOrder: true,
   checkBoardsIntervalMinutes: 1,
   followCsboardSettings: true,
+  showOnSteam: true,
   showCsboardPricesOnCsfloat: true,
   showBetterBuffOnBuff: false,
   portfolioSyncEnabled: false,

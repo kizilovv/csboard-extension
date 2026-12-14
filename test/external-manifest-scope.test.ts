@@ -24,6 +24,6 @@ test('external handshake manifest scope is exact and adds no CSFolder host acces
     false,
     'CSFolder may message the extension but the extension must not read/fetch CSFolder pages',
   );
-  assert.equal(manifest.permissions?.includes('cookies'), false);
+  // `cookies` is not judged here any more: steam-login-cookie-token.test.ts pins what it may be used for.
   assert.equal(manifest.permissions?.includes('tabs'), false);
 });

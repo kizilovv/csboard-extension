@@ -13,30 +13,25 @@
 // Also: Override ShowTradeOffer to open in new tab
 
 import { priceEngine } from '../../shared/price-engine';
-import { createLogger } from '../../shared/logger';
+import { createLogger, describeError } from '../../shared/logger';
 import { injectScript, injectStyle } from '../../shared/inject';
 import { addSSTandExtIndicators, makeItemColorful, addFloatIndicator, addDopplerPhase, addPatternIndicator, getBuffLink, buildCsfloatSearchUrl } from '../../shared/items';
 import { getPattern } from '../../shared/patternDetector';
 import { getDopplerInfo } from '../../shared/dopplerPhases';
 import { readSteamPageCredential } from '../../shared/steam-page-credential';
 import { sendMessageIfContextAlive } from '../../shared/message-bus';
+import { whenSiteEnabled } from '../../shared/enhancements';
+import {
+  fetchInventoryAssetProperties,
+  hasAnyProperty,
+  readCachedAssetProperties,
+  rememberAssetProperties,
+} from '../../shared/steam-inventory-properties';
+import type { ParsedSteamAssetProperties } from '../../shared/steam-asset-properties';
+import { markScamOffersOnList } from './p2p-scam-warning';
+import { offerItemPrice, valueOffer } from '../../shared/offer-valuation';
 
 const logger = createLogger('trade-offers-list');
-
-/**
- * The router answers a rejected handler with a plain string, and `String(err)`
- * on that gives "[object Object]" in a screenshot. Users report what the
- * console shows, so the console has to show the cause.
- */
-function describeError(err: unknown): string {
-  if (typeof err === 'string') return err;
-  if (err instanceof Error) return err.message;
-  try {
-    return JSON.stringify(err) ?? 'unknown';
-  } catch {
-    return 'unknown';
-  }
-}
 
 // ============================================================
 // Page type detection (cs2trader pattern)
@@ -95,6 +90,8 @@ interface SteamItem {
   side: 'your' | 'their';
   inOffer: string;
   offerOrigin: 'sent' | 'received';
+  /** Steam account id (32-bit) of the trade partner, from the offers read. */
+  accountid_other?: number;
   market_hash_name?: string;
   name?: string;
   type?: string;
@@ -106,6 +103,55 @@ interface SteamItem {
   paintIndex?: number | null;
   [key: string]: unknown;
 }
+
+// Partner float reads: one Steam inventory request per partner, ~650ms each
+// whatever the inventory's size, so the pacing that matters is how many run at
+// once. Three abreast measured clean on Steam; the gap keeps a long scroll
+// under roughly four reads a second. The budget is a page-load ceiling, not a
+// target — normally only the offers the user scrolls to are ever read.
+const PARTNER_ATTRIBUTE = 'data-csboard-partner';
+const PARTNER_READ_CONCURRENCY = 3;
+const PARTNER_READ_GAP_MS = 150;
+const PARTNER_THROTTLE_BACKOFF_MS = 20_000;
+const MAX_PARTNER_READS = 80;
+/* A prefetched read keeps the partner's whole inventory in memory, because the
+   offer's asset ids are not known yet. This bounds that to a few megabytes. */
+const MAX_TRACKED_PROPERTIES = 20_000;
+const MAX_THROTTLE_STRIKES = 3;
+const CACHE_WRITE_DEBOUNCE_MS = 2_000;
+
+const STEAM_ID64_BASE = BigInt('76561197960265728');
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+const steamId64FromAccountId = (accountId: unknown): string | null => {
+  const numeric = Number(accountId);
+  if (!Number.isSafeInteger(numeric) || numeric <= 0) return null;
+  return (STEAM_ID64_BASE + BigInt(numeric)).toString();
+};
+
+/** The background's inventory read already parsed properties; reshape only. */
+const normalizeProviderProperties = (apiItem: {
+  floatValue?: unknown;
+  paintSeed?: unknown;
+  defIndex?: unknown;
+  paintIndex?: unknown;
+}): ParsedSteamAssetProperties => {
+  const bounded = (value: unknown): number | undefined => {
+    const numeric = value === null || value === undefined || value === '' ? Number.NaN : Number(value);
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 1 ? numeric : undefined;
+  };
+  const whole = (value: unknown): number | undefined => {
+    const numeric = Number(value);
+    return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : undefined;
+  };
+  return {
+    floatValue: bounded(apiItem.floatValue),
+    paintSeed: whole(apiItem.paintSeed),
+    defIndex: whole(apiItem.defIndex),
+    paintIndex: whole(apiItem.paintIndex),
+  };
+};
 
 const buildCsfloatUrlForOfferItem = (item: SteamItem): string => {
   const marketHashName = item.market_hash_name || item.name || '';
@@ -145,6 +191,22 @@ function findItem(
 class TradeOffersListScript {
   private initialized = false;
 
+  /** Asset id → wear/pattern, from cache, our inventory or a partner's. */
+  private assetProperties = new Map<string, ParsedSteamAssetProperties>();
+  /** Asset ids that came out of storage — re-persisting them is a wasted write. */
+  private cachedAssetIds = new Set<string>();
+  private pendingCacheWrites = new Map<string, ParsedSteamAssetProperties>();
+  private partnerObserver: IntersectionObserver | null = null;
+  private cacheWriteTimer: number | null = null;
+  private theirItemsByPartner = new Map<string, SteamItem[]>();
+  private partnerQueue: string[] = [];
+  private queuedPartners = new Set<string>();
+  private activePartnerWorkers = 0;
+  private partnerBudget = MAX_PARTNER_READS;
+  private throttleStrikes = 0;
+  /** Shared deadline: one worker being throttled pauses all of them. */
+  private backoffUntil = 0;
+
   async init() {
     if (this.initialized) return;
     this.initialized = true;
@@ -164,6 +226,13 @@ class TradeOffersListScript {
 
     // 3. Inject ShowTradeOffer override
     injectShowTradeOfferOverride();
+
+    // 3.5. Start reading partner inventories NOW. Steam's own trade-offers API
+    // answers in 1.5-4s, and until this ran after it, every partner float was
+    // stuck behind that. The page's avatars already carry the partner account
+    // ids, which is all a read needs — the offer's asset ids only decide which
+    // of the results get drawn.
+    this.prefetchPartnersFromPage();
 
     // 4. Fetch trade offers via the background's fixed read provider.
     try {
@@ -192,8 +261,8 @@ class TradeOffersListScript {
       this.addQuickAcceptAndDeclineButtons();
 
       // 8. Enrich with float data (async)
-      this.enrichWithFloat(response.items).catch(err => {
-        logger.warn('Float enrichment failed', { error: String(err) });
+      this.enrichWithFloat(response.items).catch((err) => {
+        logger.warn(`Float enrichment failed: ${describeError(err)}`);
       });
     } catch (err) {
       // Steam data is an enhancement, not a precondition. Losing it used to
@@ -377,7 +446,7 @@ class TradeOffersListScript {
 
         // Add marketplace links (BUFF, CSFloat) — inject into Steam's popup
         const linksHtml = `
-          <a class="csboard-item-link" href="${getBuffLink(item.market_hash_name)}" target="_blank" rel="noopener noreferrer">BUFF</a>
+          <a class="csboard-item-link" href="${getBuffLink(item.market_hash_name, dopplerPhase)}" target="_blank" rel="noopener noreferrer">BUFF</a>
           <a class="csboard-item-link csboard-csfloat-link" href="${buildCsfloatUrlForOfferItem(item)}" target="_blank" rel="noopener noreferrer">CSFloat</a>
         `;
         el.insertAdjacentHTML('beforeend', `<div class="csboard-item-links">${linksHtml}</div>`);
@@ -410,43 +479,16 @@ class TradeOffersListScript {
 
       activeOfferCount++;
 
-      // Calculate totals
-      let yourTotal = 0;
-      let theirTotal = 0;
-      let yourNoPrice = false;
-      let theirNoPrice = false;
-
-      if (offer.items_to_give) {
-        for (const item of offer.items_to_give) {
-          const desc = items.find(
-            (i) => i.classid === item.classid && i.instanceid === item.instanceid
-          );
-          if (desc?.market_hash_name) {
-            const dp = desc.icon_url ? getDopplerInfo(desc.icon_url as string)?.name : undefined;
-            const price = priceEngine.getPrice(desc.market_hash_name, dp);
-            if (price) yourTotal += price.raw;
-            else yourNoPrice = true;
-          } else {
-            yourNoPrice = true;
-          }
-        }
-      }
-
-      if (offer.items_to_receive) {
-        for (const item of offer.items_to_receive) {
-          const desc = items.find(
-            (i) => i.classid === item.classid && i.instanceid === item.instanceid
-          );
-          if (desc?.market_hash_name) {
-            const dp = desc.icon_url ? getDopplerInfo(desc.icon_url as string)?.name : undefined;
-            const price = priceEngine.getPrice(desc.market_hash_name, dp);
-            if (price) theirTotal += price.raw;
-            else theirNoPrice = true;
-          } else {
-            theirNoPrice = true;
-          }
-        }
-      }
+      // Calculate totals. Shared with the scam warnings, which must call a
+      // trade a loss exactly when this badge does: see shared/offer-valuation.
+      const value = valueOffer(
+        offer as { items_to_give?: SteamItem[]; items_to_receive?: SteamItem[] },
+        (item) => offerItemPrice(item, items, (name, phase) => priceEngine.getPrice(name, phase)),
+      );
+      const yourTotal = value.give.total;
+      const theirTotal = value.receive.total;
+      const yourNoPrice = value.give.unpriced;
+      const theirNoPrice = value.receive.unpriced;
 
       const profitLoss = theirTotal - yourTotal;
       const plBase = yourTotal > 0 ? yourTotal : theirTotal;
@@ -461,8 +503,8 @@ class TradeOffersListScript {
         profitableOffers++;
       }
 
-      // P/L badge — cs2trader exact: .profitOrLoss at top-right of .tradeoffer_items_ctn
-      // Black background, colored text (green=profit, red=loss)
+      // P/L badge: .profitOrLoss at top-right of .tradeoffer_items_ctn. The sign
+      // leads the currency ("−$45.70"), the way the site prints money.
       const plColorClass = isProfit ? 'profit' : isLoss ? 'loss' : '';
       const badge = document.createElement('span');
       badge.className = `profitOrLoss contrastingBackground ${plColorClass}`;
@@ -471,7 +513,10 @@ class TradeOffersListScript {
       badge.setAttribute('data-giving-total', String(yourTotal));
       badge.setAttribute('data-p-l-percentage', String(plPercent));
       badge.setAttribute('data-updated', String(offer.time_updated || 0));
-      badge.textContent = `${plSign}${sign}${profitLoss.toFixed(2)} ${pctSign}${plPercent.toFixed(1)}%`;
+      const minus = '\u2212';
+      badge.textContent =
+        `${profitLoss < 0 ? minus : plSign}${sign}${Math.abs(profitLoss).toFixed(2)}` +
+        ` ${plPercent < 0 ? minus : pctSign}${Math.abs(plPercent).toFixed(1)}%`;
       if (yourNoPrice || theirNoPrice) badge.textContent += ' *';
 
       if (ctn) {
@@ -502,14 +547,17 @@ class TradeOffersListScript {
 
     const summary = document.createElement('div');
     summary.id = 'csboard-trades-summary';
+    // Green is for a number that is actually above zero; "Profitable 0" in
+    // green read as good news.
+    const gain = (value: number) => (value > 0 ? ' class="csb-pos"' : '');
+    summary.className = 'csb-bar';
     summary.innerHTML = `
-      <span class="csboard-logo" style="font-size:12px;">CSBOARD</span>
-      <span class="csboard-summary-item">Active: <strong>${activeCount}</strong></span>
-      <span class="csboard-summary-sep">|</span>
-      <span class="csboard-summary-item">Profitable: <strong class="csboard-summary-green">${profitableCount}</strong></span>
-      <span class="csboard-summary-sep">|</span>
-      <span class="csboard-summary-item">Potential profit: <strong class="csboard-summary-green">${sign}${totalProfit.toFixed(2)}</strong></span>
-      <select id="csboard-offer-sort" class="csboard-sort-dropdown">
+      <span class="csb-wordmark">CSBOARD</span>
+      <span class="csb-stat"><span class="csb-stat-k">Active</span><b>${activeCount}</b></span>
+      <span class="csb-stat"><span class="csb-stat-k">Profitable</span><b${gain(profitableCount)}>${profitableCount}</b></span>
+      <span class="csb-stat"><span class="csb-stat-k">Potential profit</span><b${gain(totalProfit)}>${sign}${totalProfit.toFixed(2)}</b></span>
+      <span class="csb-bar-end">
+      <select id="csboard-offer-sort" class="csb-select">
         <option value="default">Sort: Default</option>
         <option value="profit_amount">Most profitable</option>
         <option value="loss_amount">Most losing</option>
@@ -519,7 +567,8 @@ class TradeOffersListScript {
         <option value="giving_value">Highest giving</option>
       </select>
       <button id="csboard-save-sort" class="csboard-save-sort" title="Save as my default sorting">Save</button>
-      <button id="csboard-trade-history-btn" class="csboard-trade-history-btn" title="Open Trade History">Trade History</button>
+      <button id="csboard-trade-history-btn" class="csb-btn csb-btn-brand" title="Open Trade History">Trade history</button>
+      </span>
     `;
 
     const leftCol = document.querySelector('.profile_leftcol');
@@ -573,14 +622,34 @@ class TradeOffersListScript {
   // Replaces Steam's confirm-dialog decline with instant API call
 
   // --- Enrich items with float via Steam APIs ---
+  //
+  // Our side comes from the token-backed inventory read. The partner's side
+  // used to be left blank here on the theory that a partner inventory needs
+  // trade-page context — it does not: the public community inventory endpoint
+  // serves `asset_properties` for any profile. See steam-inventory-properties.
   private async enrichWithFloat(items: SteamItem[]) {
     // Get our steamid
     const steamIdScript = "document.querySelector('body').setAttribute('mySteamId', typeof g_steamID !== 'undefined' ? g_steamID : '');";
     const mySteamId = injectScript(steamIdScript, true, 'getMySteamId', 'mySteamId');
 
-    let enriched = 0;
+    // A float never changes, so an asset id read on an earlier visit costs
+    // Steam nothing now. This is what keeps a page reload from re-reading
+    // every partner's inventory.
+    try {
+      const cached = await readCachedAssetProperties();
+      for (const [assetId, parsed] of cached) {
+        this.cachedAssetIds.add(assetId);
+        if (!this.assetProperties.has(assetId)) this.assetProperties.set(assetId, parsed);
+      }
+    } catch (err) {
+      logger.warn(`Could not read the asset property cache: ${describeError(err)}`);
+    }
 
-    // 1. Our items — GetInventoryItemsWithDescriptions
+    // 1. Partner items: match the reads already in flight to the offer's items,
+    // and watch the rest of the page for what still has to be read.
+    let enriched = this.scheduleTheirFloats(items);
+
+    // 2. Our items — GetInventoryItemsWithDescriptions
     if (mySteamId) {
       try {
         const result = await new Promise<any>((resolve, reject) => {
@@ -590,61 +659,220 @@ class TradeOffersListScript {
               data: { steamId: mySteamId, ...(readSteamPageCredential() ?? {}) },
             },
             (resp) => {
-              if (chrome.runtime.lastError) { reject(chrome.runtime.lastError.message); return; }
-              if (resp?.error) { reject(resp.error); return; }
+              if (chrome.runtime.lastError) {
+                reject(new Error(chrome.runtime.lastError.message ?? 'message port closed'));
+                return;
+              }
+              if (resp?.error) { reject(new Error(describeError(resp.error))); return; }
               resolve(resp);
             }
           );
         });
         if (result?.items) {
-          const floatMap: Record<string, { fv: number; ps: number | null; defIndex: number | null; paintIndex: number | null }> = {};
           for (const apiItem of result.items) {
-            const rawFloatValue = apiItem.floatValue;
-            const floatValue = rawFloatValue === null || rawFloatValue === undefined || rawFloatValue === ''
-              ? Number.NaN
-              : Number(rawFloatValue);
-            if (Number.isFinite(floatValue) && floatValue >= 0 && floatValue <= 1) {
-              floatMap[apiItem.assetid] = {
-                fv: floatValue,
-                ps: Number.isFinite(Number(apiItem.paintSeed)) ? Number(apiItem.paintSeed) : null,
-                defIndex: Number.isInteger(apiItem.defIndex) ? apiItem.defIndex : null,
-                paintIndex: Number.isInteger(apiItem.paintIndex) ? apiItem.paintIndex : null,
-              };
-            }
+            const assetId = String(apiItem?.assetid ?? '');
+            if (!assetId) continue;
+            const parsed = normalizeProviderProperties(apiItem);
+            if (hasAnyProperty(parsed)) this.assetProperties.set(assetId, parsed);
           }
-          // Apply to DOM
-          for (const item of items) {
-            if (item.side !== 'your') continue;
-            const aid = String(item.assetid ?? '');
-            if (!aid) continue;
-            const fdata = floatMap[aid];
-            if (!fdata) continue;
-            item.floatValue = fdata.fv;
-            item.paintSeed = fdata.ps;
-            item.defIndex = fdata.defIndex;
-            item.paintIndex = fdata.paintIndex;
-            // Find DOM element and add float
-            const el = this.findItemElement(item);
-            if (el && !el.querySelector('.floatIndicator')) {
-              addFloatIndicator(el as HTMLElement, fdata.fv, 4);
-              enriched++;
-            }
-            const csfloatLink = el?.querySelector<HTMLAnchorElement>('.csboard-csfloat-link');
-            if (csfloatLink) csfloatLink.href = buildCsfloatUrlForOfferItem(item);
-          }
+          enriched += this.applyKnownProperties(items.filter((item) => item.side === 'your'));
           logger.info('Enriched OUR items on list', { apiItems: result.items.length, enriched });
         }
       } catch (err) {
-        logger.warn('Failed to enrich our items on list', { error: String(err) });
+        logger.warn(`Failed to enrich our items on list: ${describeError(err)}`);
       }
     }
-
-    // Partner float on list page: not feasible (partnerinventory requires trade page context)
-    // Partner float works on individual trade offer pages
 
     if (enriched > 0) {
       logger.info('Float enrichment on trade offers list complete', { enriched });
     }
+  }
+
+  // --- Partner floats -------------------------------------------------
+  // Every partner is one Steam inventory request, and Steam answers those at
+  // roughly four a second no matter how many run at once — so the reads are
+  // queued, and only for the offers the user actually reaches.
+
+  /**
+   * Queue the partners whose offers are on screen, straight from the page.
+   * This runs before the offers API answers, which is the whole point: the
+   * account id in each offer's avatar is enough to start reading.
+   */
+  private prefetchPartnersFromPage() {
+    const observer = this.watchOffersForPartners();
+    let watched = 0;
+
+    for (const offerEl of document.querySelectorAll<HTMLElement>('[id^="tradeofferid_"]')) {
+      const ctn = offerEl.querySelector('.tradeoffer_items_ctn');
+      if (!ctn || ctn.classList.contains('inactive')) continue;
+
+      const accountId = offerEl.querySelector('.playerAvatar')?.getAttribute('data-miniprofile');
+      const partnerId = steamId64FromAccountId(accountId);
+      if (!partnerId) continue;
+
+      offerEl.setAttribute(PARTNER_ATTRIBUTE, partnerId);
+      observer.observe(offerEl);
+      watched += 1;
+    }
+
+    logger.info('Watching offers for partner floats', { offers: watched });
+  }
+
+  private watchOffersForPartners(): IntersectionObserver {
+    if (this.partnerObserver) return this.partnerObserver;
+
+    this.partnerObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        this.partnerObserver?.unobserve(entry.target);
+        const partnerId = entry.target.getAttribute(PARTNER_ATTRIBUTE);
+        if (partnerId) this.enqueuePartner(partnerId);
+      }
+      // Read a screen ahead of the scroll, so a float is already there by the
+      // time the offer is actually looked at.
+    }, { rootMargin: '800px' });
+
+    return this.partnerObserver;
+  }
+
+  /** Bind the offers API's items to their partner, then draw what is known. */
+  private scheduleTheirFloats(items: SteamItem[]): number {
+    for (const item of items) {
+      if (item.side !== 'their') continue;
+      if (!String(item.assetid ?? '')) continue;
+
+      const partnerId = steamId64FromAccountId(item.accountid_other);
+      // No element means the offer is inactive or gone; nothing to draw on.
+      if (!partnerId || !this.findItemElement(item)) continue;
+
+      const bucket = this.theirItemsByPartner.get(partnerId);
+      if (bucket) bucket.push(item);
+      else this.theirItemsByPartner.set(partnerId, [item]);
+    }
+
+    return this.applyKnownProperties(items);
+  }
+
+  private enqueuePartner(partnerId: string) {
+    if (this.queuedPartners.has(partnerId)) return;
+    this.queuedPartners.add(partnerId);
+    this.partnerQueue.push(partnerId);
+    this.runPartnerQueue();
+  }
+
+  private runPartnerQueue() {
+    while (this.activePartnerWorkers < PARTNER_READ_CONCURRENCY &&
+           this.partnerQueue.length > 0 &&
+           this.partnerBudget > 0) {
+      this.activePartnerWorkers += 1;
+      void this.readPartnerQueue();
+    }
+  }
+
+  private async readPartnerQueue() {
+    try {
+      while (this.partnerQueue.length > 0 && this.partnerBudget > 0) {
+        const waitMs = this.backoffUntil - Date.now();
+        if (waitMs > 0) await delay(waitMs);
+
+        const partnerId = this.partnerQueue.shift();
+        if (!partnerId) continue;
+
+        this.partnerBudget -= 1;
+        const outcome = await fetchInventoryAssetProperties(partnerId);
+
+        if (outcome.status === 'throttled') {
+          // Steam asked us to slow down. The partner keeps its place in line
+          // and every worker waits — retrying now only digs deeper.
+          this.partnerQueue.unshift(partnerId);
+          this.partnerBudget += 1;
+          this.throttleStrikes += 1;
+          if (this.throttleStrikes > MAX_THROTTLE_STRIKES) {
+            logger.warn('Steam keeps throttling inventory reads; partner floats stop here');
+            this.partnerQueue.length = 0;
+            break;
+          }
+          this.backoffUntil = Date.now() + PARTNER_THROTTLE_BACKOFF_MS;
+          continue;
+        }
+
+        if (outcome.status === 'ok') {
+          // Held in memory for the whole inventory; only the asset ids that
+          // end up drawn on an offer are written to storage.
+          for (const [assetId, parsed] of outcome.properties) {
+            if (this.assetProperties.size >= MAX_TRACKED_PROPERTIES) break;
+            if (!this.assetProperties.has(assetId)) this.assetProperties.set(assetId, parsed);
+          }
+          const drawn = this.applyKnownProperties(this.theirItemsByPartner.get(partnerId) ?? []);
+          logger.info('Enriched PARTNER items on list', {
+            partnerId, properties: outcome.properties.size, drawn,
+          });
+        } else {
+          // Private profile or a hard failure — asking again would repeat it.
+          logger.info('Partner inventory unavailable', { partnerId, status: outcome.status });
+        }
+
+        await delay(PARTNER_READ_GAP_MS);
+      }
+    } finally {
+      this.activePartnerWorkers -= 1;
+    }
+  }
+
+  private schedulePropertyCacheWrite() {
+    if (this.cacheWriteTimer !== null) return;
+    this.cacheWriteTimer = window.setTimeout(() => {
+      this.cacheWriteTimer = null;
+      const pending = new Map(this.pendingCacheWrites);
+      this.pendingCacheWrites.clear();
+      rememberAssetProperties(pending).catch((err) => {
+        logger.warn(`Could not persist asset properties: ${describeError(err)}`);
+      });
+    }, CACHE_WRITE_DEBOUNCE_MS);
+  }
+
+  /** Draw every property already known for these items. Returns floats drawn. */
+  private applyKnownProperties(items: SteamItem[]): number {
+    let drawn = 0;
+    for (const item of items) {
+      const assetId = String(item.assetid ?? '');
+      if (!assetId) continue;
+      const parsed = this.assetProperties.get(assetId);
+      if (!parsed) continue;
+      if (this.applyItemProperties(item, parsed)) drawn += 1;
+    }
+    return drawn;
+  }
+
+  private applyItemProperties(item: SteamItem, parsed: ParsedSteamAssetProperties): boolean {
+    const el = this.findItemElement(item) as HTMLElement | null;
+    if (!el) return false;
+
+    if (parsed.floatValue !== undefined) item.floatValue = parsed.floatValue;
+    if (parsed.paintSeed !== undefined) item.paintSeed = parsed.paintSeed;
+    if (parsed.defIndex !== undefined) item.defIndex = parsed.defIndex;
+    if (parsed.paintIndex !== undefined) item.paintIndex = parsed.paintIndex;
+
+    const alreadyDrawn = el.querySelector('.floatIndicator') !== null;
+    addFloatIndicator(el, item.floatValue, 4);
+    const drewFloat = !alreadyDrawn && el.querySelector('.floatIndicator') !== null;
+
+    // The seed only arrives with this enrichment, so the pattern badge that
+    // addItemInfo could not compute is filled in now.
+    if (typeof item.paintSeed === 'number' && item.market_hash_name) {
+      addPatternIndicator(el, getPattern(item.market_hash_name, item.paintSeed));
+    }
+
+    const csfloatLink = el.querySelector<HTMLAnchorElement>('.csboard-csfloat-link');
+    if (csfloatLink) csfloatLink.href = buildCsfloatUrlForOfferItem(item);
+
+    const assetId = String(item.assetid ?? '');
+    if (assetId && !this.cachedAssetIds.has(assetId)) {
+      this.pendingCacheWrites.set(assetId, parsed);
+      this.schedulePropertyCacheWrite();
+    }
+
+    return drewFloat;
   }
 
   // Find DOM element for a trade offer item
@@ -830,8 +1058,21 @@ function init() {
   });
 }
 
+/* The master switch is checked here, once, before anything is drawn. */
+const bootstrap = () => { init(); };
+
+/*
+  The scam warning starts OUTSIDE the switch: it guards a sold skin, not a
+  decoration. See p2p-scam-warning.ts.
+*/
+const startScamGuard = () => { markScamOffersOnList(); };
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', () => {
+    startScamGuard();
+    whenSiteEnabled('steam', bootstrap);
+  });
 } else {
-  init();
+  startScamGuard();
+  whenSiteEnabled('steam', bootstrap);
 }
