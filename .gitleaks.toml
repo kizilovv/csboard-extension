@@ -1,0 +1,12 @@
+# Reviewed 14.12.2026: these files hold made-up test values only (a throwaway HPKE/ES256
+# fixture key pair and an unsigned Steam-shaped JWT). Anything else is a real finding.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "test-only fixtures"
+paths = [
+  '''(^|/)tests/fixtures/gateway-portfolio-sync-v1\.json$''',
+  '''(^|/)tests/fixtures/generate-gateway-fixture\.mjs$''',
+  '''(^|/)test/steam-login-renewal\.test\.ts$''',
+]

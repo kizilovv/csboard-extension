@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { fetchInventoryAssetProperties } from '../src/shared/steam-inventory-properties.ts';
 
-const PARTNER = '76561199832227436';
+const PARTNER = '76561198000000088';
 
 /** One asset with a wear rating, one container that legitimately has none. */
 const page = (overrides: Record<string, unknown> = {}) => ({

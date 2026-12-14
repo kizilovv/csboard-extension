@@ -12,8 +12,8 @@ const HEX_LINK = `steam://rungame/730/76561202255233023/+csgo_econ_action_previe
 test('The inspect token is taken from both the encoded and the spaced link form', () => {
   assert.equal(cs2InspectToken(HEX_LINK), CERTIFICATE);
   assert.equal(
-    cs2InspectToken(`steam://rungame/730/76561202255233023/+csgo_econ_action_preview S76561199418447383A53604992376D1234567890123456`),
-    'S76561199418447383A53604992376D1234567890123456',
+    cs2InspectToken(`steam://rungame/730/76561202255233023/+csgo_econ_action_preview S76561198000000099A53604992376D1234567890123456`),
+    'S76561198000000099A53604992376D1234567890123456',
   );
 });
 

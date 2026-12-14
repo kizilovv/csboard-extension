@@ -1,116 +1,106 @@
-# CSBOARD Extension
+# CSBOARD extension
 
-CS2 trading helper for Steam Community, CSFloat and Buff163. Version 1.1 combines price overlays, exact CSFloat lookups, opt-in Buff marketplace helpers, user-confirmed Steam Market listing tools, and optional encrypted portfolio synchronization.
+**Install from the Chrome Web Store:** <https://chromewebstore.google.com/detail/csboard-tool-for-cs2-trad/lbaohfibjjcofpfcljmmffenioebpipl>
+
+This repository holds the source of the extension that is live in the Store. Every Store
+release is pushed here with a `v<version>` tag and a GitHub release that carries the zip
+built from that tag, so you can rebuild it and compare it with the Store copy.
 
 - Homepage: <https://csboard.com>
 - Privacy policy: [PRIVACY.md](PRIVACY.md)
 - Terms: <https://csboard.com/en/terms>
-- License: [MIT](LICENSE)
+- License: [MIT](LICENSE); bundled libraries: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- Release notes: [CHANGELOG.md](CHANGELOG.md)
 
-## Features
+## What it does
 
-- Multi-source prices on Steam inventory, market, trade-offer, history and profile surfaces.
-- One asset-aware CSFloat lookup builder with StatTrak/Souvenir category, wear, float, paint and lowest-price filters.
-- Popup settings for currency, price source, CSBOARD-settings sync and the CSBOARD comparison on CSFloat.
-- Opt-in BetterBuff-style helpers on Buff163: listing age, selected-currency display, explicit live-price comparisons and safe item/search links. The Buff surface is off by default and never uploads Buff responses.
-- Steam `Sell`, `Quick Sell`, `Instant Sell` and sequential bulk review. Every write is initiated and confirmed by the user and goes directly to Steam.
-- Optional CSFolder-authorized portfolio pairing and synchronization of normalized own-inventory contexts `2` and `16` plus up to 100 most recent Steam trades. When Trade History is enabled, accepted offers from the last 30 days add correlation metadata: an optional completed trade ID and allowlisted Buff163/CSFloat marketplace hint. Active trade offers and raw Steam offer notes/messages are not uploaded, and Steam Market history remains unavailable. Uploads and both visible sources are off by default; after explicit opt-in the same safe path supports Sync now and automatic sync about once per hour.
-- On request from an exact CSBOARD origin, an immediate inventory sync so a listing on the website can be backed by a fresh snapshot. The site is told only that a run started and whether it is still going. Listing publication itself was removed from the extension in 1.1.6; no build can create, buy, settle or cancel a listing or order, and neither CSBOARD nor any website can create, accept or confirm a Steam trade.
+It is the browser half of the CSBOARD marketplace and a CS2 trading helper for Steam
+Community, CSFloat and Buff163.
 
-## Security boundary
+**On the pages you visit**
 
-- `onMessageExternal` exposes to the two exact CSBOARD origins a bounded `GET_EXTENSION_STATUS` response (since 1.1.26 it also carries `steamSession`: `ok`, `missing` or `unknown`, one word read from local storage and never an account id) plus, since 1.1.6, `RUN_MANUAL_SYNC` and `GET_PORTFOLIO_SYNC_STATUS`. Those two check their preconditions instead of fixing them: an unpaired install, or one with uploads off, is refused with a code and nothing is enabled on its behalf, and neither returns Steam data to the page. `https://csfolder.com` gets one exact-schema `PAIR_AND_ENABLE_PORTFOLIO_SYNC` action, which accepts only a single-use CSFolder code, enables exactly Inventory + Trade History and triggers the existing fenced sync path. No origin can unpair, select arbitrary sources, sell, trade or expose Steam credentials.
-- Steam cookies, `sessionid`, access/session tokens, passwords and Steam Guard/shared/identity secrets never leave the browser and never enter the sync outbox.
-- A narrow internal read-session provider can add a session-only Steam credential only to fixed read operations. Callers never receive the credential.
-- Version 1.1.4 restores hourly sync with third-party cookies blocked: an exact-origin Steam content script offers the page's short-lived credential to the worker, where it is account-bound, memory-only and never logged, stored locally or uploaded.
-- Opt-in portfolio chunks are validated and scanned, then encrypted before `fetch()` with the versioned CSBOARD HPKE gateway protocol and signed by a non-extractable per-install device key.
-- Before chunking, redundant localized inventory `name` and per-asset Steam CDN `iconUrl` fields are omitted. Canonical market name, composite app/context/asset identity and all ownership, hold, wear, paint and sticker facts needed for reconciliation/P2P remain intact; this keeps a metadata-rich 5,000-item snapshot inside the fixed 64-chunk contract.
-- The backend re-checks signatures, time windows, replay/idempotency and the same secret denylist after decrypt. Missing production key configuration fails closed; there is no plaintext fallback.
-- All extension executable code is bundled in the Manifest V3 artifact. No remote JavaScript or WebAssembly is loaded.
+- Prices from several sources on Steam inventory, market, trade-offer, trade-history and
+  profile pages; float, paint seed and sticker details; links to the same item on CSFloat
+  and Buff163. On CSFloat and (opt-in) Buff163 it adds listing age, price comparisons and
+  currency display.
+- Steam Market **Sell**, **Quick Sell**, **Instant Sell** and bulk review. These run only on
+  your click on the Steam page and go straight to Steam.
+- On Steam's trade offers page: an accept button and a one-click decline that skips Steam's
+  confirm dialog.
 
-## Network destinations
+**Trades for CSBOARD orders.** These run when the csboard.com / csboard.trade page asks the
+extension (normally on your button press there) or on the extension's own timer. The extension does not do Steam
+Guard confirmations: an offer that gives items away still needs your confirmation in the Steam
+mobile app.
 
-| Destination | Purpose |
+- **Sends a P2P trade offer** for your sale when the CSBOARD site asks for it. The site passes only
+  the order id; the extension fetches the items, buyer trade link and message from CSBOARD and
+  sends the offer from your Steam session. Top-up deals and multi-offer trade tasks work the
+  same way. A trade task is refused if the signed-in Steam account is not the task's sender.
+- **Accepts a swap offer** when the CSBOARD site asks, after checking it on Steam: it
+  must be active, come from the bot CSBOARD names (when CSBOARD names one), and ask only for the items you sold.
+- **Gift auto-accept** ("Accept gifts", **off by default**). When on, every few minutes it
+  accepts received offers that take nothing from you and that CSBOARD confirms as its own
+  delivery. The switch is shared with your CSBOARD account: turning it on or off on the site,
+  in the app or in the popup changes it everywhere.
+- **Cancels** offers that CSBOARD has queued for cancellation (for example an expired order),
+  never one Steam already shows as accepted.
+- Tracks the state of offers and trades for your CSBOARD orders and can prove a delivered
+  trade to CSBOARD's notary (TLSNotary, below).
+- Keeps your Steam login alive: if Steam signed you out it may open one background
+  Steam tab (once a day; every 30 minutes while Steam does not answer), and with the optional `*.steampowered.com` permission it
+  renews the login the way Steam's store page does.
+
+## What it sends to CSBOARD
+
+Requests go to `https://csboard.com/api` or `https://csboard.trade/api` with your CSBOARD
+login cookie.
+
+| What | When |
 |---|---|
-| CSBOARD `/api/extension/*` | Public price/rate feeds and extension health |
-| CSBOARD `/api/auth/*` | Optional cookie-authenticated user/settings and logout |
-| CSBOARD `/api/extension/v2/*` | Opt-in encrypted pairing confirmation, device status/revoke and normalized portfolio ingestion |
-| Steam Community / Web API | Page overlays, fixed authenticated reads and direct user-confirmed market actions |
-| CSFloat | The visited marketplace page, its public metadata, and exact search links |
-| Buff163 | Opt-in local enhancement of the visited Buff page and its same-origin marketplace responses |
+| Status check-in: extension version, your SteamID64, whether a Steam login and the optional permissions are present, error strings, counts of watched orders, time of the last pass | Every 1 minute by default (CSBOARD may slow it to 5 minutes) |
+| Full pass: reads your CSBOARD sales and orders, reports the state of their Steam offers, uploads Steam trade-history rows that name those items (trade id, partner SteamID, status, time, asset ids), fetches the cancel / gift-check / notary lists | Every 3 minutes by default (up to 15) |
+| Inventory snapshot (CS2 contexts 2 and 16) | When the CSBOARD site asks for a refresh |
+| Steam offers exchanged with people you chat with on CSBOARD (ids, partner, state, items) | Every 10 minutes; on by default, a popup switch |
+| Price feeds and exchange rates (downloads) | Every 5 to 60 minutes |
+| Encrypted portfolio sync (HPKE, signed by a per-install device key) | Only after you pair with CSFolder and turn it on |
 
-The pairing code is generated in the user's authenticated CSFolder portfolio,
-not by CSBOARD. The extension has no CSFolder host permission and does not call
-the CSFolder consume API. After the user's explicit connect click, that exact
-origin may send only the bounded code/request message to the installed extension.
-The extension places the code only inside the HPKE-encrypted `pair/confirm`
-envelope; CSBOARD then validates
-the one-time assertion through a dedicated TLS + HMAC server-to-server call to
-CSFolder and durably binds the returned SteamID64. There is no CSBOARD
-`/pair/create` route.
+The CSFolder portfolio sync is opt-in: after pairing, it uploads the normalized inventory
+(contexts 2 and 16) and up to 100 most recent Steam trades, encrypted, with automatic sync
+about once per hour. With Trade History on, accepted offers from the last 30 days add an
+optional completed trade id and a marketplace hint. Active trade offers and raw Steam offer
+notes or messages are not uploaded on this path.
 
-Steam Market writes are never proxied through CSBOARD. Portfolio uploads use
-`credentials: omit` after device pairing and are accepted only by the dedicated
-protected gateway.
+Your Steam login token and `sessionid` are sent only to Steam. For a notary proof the
+extension opens a TLS session to `api.steampowered.com` through CSBOARD's notary relay
+(`wss://`), and the token bytes are hidden from what is disclosed. Passwords and Steam Guard
+secrets are never read.
 
-## Build and verification
+The pages `csboard.com`, `csboard.trade` and `csfolder.com` can message the extension
+(`externally_connectable`); the accepted message types are listed in
+`src/background/external-router.ts`.
+
+## Build
+
+Node 20.11+.
 
 ```bash
-npm install
-npm run typecheck
+npm ci
 npm test
-npm run build
-npm run audit:capabilities
-npm run test:artifact
+npm run build          # unpacked build in build/, load it via chrome://extensions
 ```
 
-Output is `build/`, which can be loaded as an unpacked Chrome extension. A Store candidate additionally requires pinned production gateway configuration:
+The Store package pins CSBOARD's public gateway key (public x/y only; private keys never
+leave the backend):
 
 ```bash
-CSBOARD_EXTENSION_BUILD_PROFILE=store \
-CSBOARD_GATEWAY_HOSTS=https://csboard.com,https://csboard.trade \
-CSBOARD_GATEWAY_ROOT_JWK='{"kty":"EC","crv":"P-256","kid":"…","x":"…","y":"…"}' \
+export CSBOARD_EXTENSION_BUILD_PROFILE=store
+export CSBOARD_GATEWAY_HOSTS=https://csboard.com,https://csboard.trade
+export CSBOARD_GATEWAY_ROOT_JWK='{"kty":"EC","crv":"P-256","x":"ByY92Po9GP_WLOMCdZHZv7mP_oqRZNKQ7HwrYSSm_Gc","y":"hTBDSAspSAK4mRfxZGkGBUF4s6WPwgyjNCXy9NwRcvI","kid":"discovery-20260809-99b4e617","alg":"ES256","key_ops":["verify"],"ext":true}'
 npm run build:store
-npm run package:store
+npm run package:store  # artifacts/releases/csboard-extension-<version>-store.zip + .sha256
 ```
 
-`package:store` re-runs the packaged capability tests, requires a clean commit,
-and writes a deterministic Store zip, SHA-256 file, normalized SPDX SBOM,
-SBOM SHA-256 and provenance JSON under `artifacts/releases/`. The provenance
-binds the archive, source commit, build profile and SBOM digest. The build
-variable contains only the public discovery root; HPKE and discovery private
-keys remain backend-only.
-
-Without the owner-provided public root, build the explicit local preflight:
-
-```bash
-npm run build
-npm run package:preflight
-```
-
-That deterministic archive contains `UNCONFIGURED-NOT-FOR-WEB-STORE.txt`.
-Lookup, settings and local Steam UI can be reviewed unpacked, while protected
-portfolio sync fails closed. The repository does not contain production private
-keys. Store upload, production migrations and deployment are separate
-owner-approved actions.
-
-## Layout
-
-```text
-src/
-  background/       internal router, Steam read provider, collector, HPKE gateway/outbox
-  content-scripts/  Steam, CSFloat and opt-in Buff163 UI
-  popup/            settings, pairing and manual-sync UI
-  shared/           schemas, pricing, lookup and normalized contracts
-scripts/            release/config/capability gates
-test/               source-level unit and contract tests
-test-artifact/      black-box tests against the real bundled service worker
-```
-
-See [CHANGELOG.md](CHANGELOG.md) and
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for release notes and
-dependency notices.
-
-## Privacy
-
-There is no advertising, behavioral analytics or remote telemetry by default. Portfolio synchronization is disabled until the user pairs and explicitly enables it. Inventory and Trade History are the only visible source choices; accepted-offer correlation follows Trade History. See [PRIVACY.md](PRIVACY.md) for the exact collected fields and exclusions.
+The zip is deterministic. Compared with the copy the Store serves, it differs only by what the
+Store adds itself: `update_url` in `manifest.json` and `_metadata/verified_contents.json`.
+See [RELEASING.md](RELEASING.md).
