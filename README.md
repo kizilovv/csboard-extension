@@ -1,5 +1,10 @@
 # CSBOARD Extension
 
+> **Install the current version from the [Chrome Web Store](https://chromewebstore.google.com/detail/csboard-tool-for-cs2-trad/lbaohfibjjcofpfcljmmffenioebpipl).**
+> This repository holds an old build (1.1.7) and is not updated with Store releases. Do not install the zip or the release assets from here.
+>
+> The Store version differs from what is described below. Among other things, it can list items on the Steam Market and send P2P trade offers for your CSBOARD sales. Nothing is sent unless you click, and Steam Guard confirmation still applies. It also reports the extension's status and version to CSBOARD. Everything below this note describes build 1.1.7 only.
+
 CS2 trading helper for Steam Community, CSFloat and Buff163. Version 1.1 combines price overlays, exact CSFloat lookups, opt-in Buff marketplace helpers, user-confirmed Steam Market listing tools, and optional encrypted portfolio synchronization.
 
 - Homepage: <https://csboard.com>
